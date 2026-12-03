@@ -101,6 +101,66 @@ def _post(provider: str, front: bytes, back: bytes, timeout: float) -> dict:
     return data
 
 
+# ---- Findings drawn as pins on the card photo (the new result screen) --------------------------------------
+# The web checker answers with written observations, not positions. Each observation becomes one pin: a short
+# title (English + Thai), a colour status, a side of the card and a default spot for that kind of finding.
+# Nothing here changes the verdict or the confidence, it only shapes how they are shown. No per-finding score
+# is invented: 'score' stays None, so the screen shows none.
+# (id, keywords, title if fine, title if concern, Thai if fine, Thai if concern, default side, x %, y %)
+_TOPICS = (
+    ('template', ('เทมเพลต', 'template', 'โลโม', 'lomo'), 'Official card back', 'Generic template back', 'ด้านหลังตรงแบบการ์ด', 'ด้านหลังเป็นเทมเพลตทั่วไป', 'back', 50, 50),
+    ('photo', ('แสง', 'เบลอ', 'ไม่ชัด', 'มืด', 'สะท้อน', 'glare', 'blur', 'ภาพถ่าย', 'ข้อจำกัดของภาพ', 'คุณภาพภาพ'), 'Good photo', 'Photo limits the check', 'รูปถ่ายชัดเจน', 'รูปถ่ายจำกัดการตรวจ', 'front', 50, 50),
+    ('corners', ('มุม', 'corner'), 'Clean corners', 'Corners look off', 'มุมคมสะอาด', 'มุมผิดปกติ', 'front', 10, 9),
+    ('borders', ('ขอบ', 'border', 'edge'), 'Even borders', 'Uneven borders', 'ขอบสม่ำเสมอ', 'ขอบไม่สม่ำเสมอ', 'front', 50, 6),
+    ('logo_text', ('โลโก้', 'logo', 'ตัวอักษร', 'ข้อความ', 'ลายเซ็น', 'ฟอนต์', 'font', 'text', 'ลายน้ำ'), 'Logo and text match', 'Logo or text looks off', 'โลโก้และตัวอักษรตรง', 'โลโก้หรือตัวอักษรผิดปกติ', 'back', 50, 22),
+    ('surface', ('พื้นผิว', 'เคลือบ', 'ฟอยล์', 'foil', 'เงา', 'surface', 'กระดาษ'), 'Even surface finish', 'Patchy surface', 'พื้นผิวสม่ำเสมอ', 'พื้นผิวไม่สม่ำเสมอ', 'back', 74, 50),
+    ('print', ('พิมพ์', 'เม็ดสกรีน', 'halftone', 'pixel', 'พิกเซล', 'โมเร', 'moire', 'หน้าจอ', 'คมชัด'), 'Sharp, clean print', 'Print looks reprinted', 'งานพิมพ์คมชัด', 'งานพิมพ์ดูผิดปกติ', 'front', 50, 30),
+    ('reference', ('อ้างอิง', 'ตรงกับ', 'ต้นฉบับ', 'reference', 'official'), 'Matches the official card', 'Differs from official', 'ตรงกับการ์ดต้นฉบับ', 'ต่างจากการ์ดต้นฉบับ', 'front', 50, 90),
+    ('color', ('สี', 'color', 'colour', 'โทน'), 'True colors', 'Colors look off', 'สีตรงต้นฉบับ', 'สีผิดเพี้ยน', 'front', 50, 74),
+)
+_OTHER_TOPIC = ('note', (), 'Other note', 'Other concern', 'ข้อสังเกตอื่น', 'ข้อสังเกตที่ควรดู', 'front', 50, 45)
+
+
+def _side_of(text: str, default: str) -> str:
+    low = text.lower()
+    f = [i for i in (low.find('ด้านหน้า'), low.find('front')) if i >= 0]
+    b = [i for i in (low.find('ด้านหลัง'), low.find('back')) if i >= 0]
+    if not f and not b:
+        return default
+    return 'front' if (min(f) if f else 10 ** 9) <= (min(b) if b else 10 ** 9) else 'back'
+
+
+def _criteria_from_observations(obs: list, verdict: str) -> list:
+    bad_verdict = verdict in ('Suspicious', 'Likely Counterfeit')
+    out: list[dict] = []
+    used: dict = {}
+    for o in obs:
+        if not isinstance(o, dict):
+            continue
+        text = str(o.get('text', '')).strip()
+        if not text:
+            continue
+        low = text.lower()
+        topic = next((t for t in _TOPICS if any(k in low for k in t[1])), _OTHER_TOPIC)
+        key, _kw, en_ok, en_bad, th_ok, th_bad, side0, x, y = topic
+        positive = o.get('type') == 'positive'
+        if positive:
+            status = 'authentic'
+        elif key == 'photo' or not bad_verdict:
+            status = 'unsure'          # a doubt about the photo, or a concern on a card the AI did not call fake
+        else:
+            status = 'suspicious'
+        side = _side_of(text, side0)
+        n = used.get((side, key), 0)
+        used[(side, key)] = n + 1
+        out.append({'id': f'{key}_{len(out) + 1}', 'title': en_ok if positive else en_bad,
+                    'title_th': th_ok if positive else th_bad, 'status': status, 'score': None,
+                    'detail': text[:400], 'side': side, 'x': min(92, x + 9 * n), 'y': min(92, y + 9 * n)})
+        if len(out) >= 8:
+            break
+    return out
+
+
 def _to_app_result(data: dict, provider: str, attempts: list, quality: dict, issues: list, views: list, ref_count: int):
     conf = max(0, min(100, int(round(data['confidence_score']))))
     obs = data.get('observations') or []
@@ -124,6 +184,8 @@ def _to_app_result(data: dict, provider: str, attempts: list, quality: dict, iss
             'local_reference_count_ignored': ref_count,
         },
         'provider': f'collectra-web:{provider}',
+        'criteria': _criteria_from_observations(obs, data['verdict']),
+        'scored': True,
     }
 
 

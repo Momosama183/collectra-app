@@ -1,10 +1,10 @@
 from __future__ import annotations
-import sqlite3, secrets
+import os, sqlite3, secrets
 from pathlib import Path
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = ROOT / 'data'
+DATA_DIR = Path(os.getenv('COLLECTRA_DATA_DIR') or (ROOT / 'data'))
 DB_PATH = DATA_DIR / 'collectra.db'
 UPLOADS = DATA_DIR / 'uploads'
 REFERENCES = DATA_DIR / 'references'

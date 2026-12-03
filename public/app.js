@@ -200,8 +200,9 @@ async function submitSellerCode(){const email=($('#slEmail').value||'').trim(),p
 /* ===================================================================
    v10 - K-pop card checker (Verify Card page)
    =================================================================== */
-function vVerdictText(v){return({'Likely Authentic':L('Likely authentic','น่าจะเป็นของแท้'),'Needs Manual Review':L('Not sure. Needs a closer look','ไม่แน่ใจ ควรตรวจเพิ่ม'),'Suspicious':L('Looks suspicious','น่าสงสัย')})[v]||v}
-function vTone(r){return r.verdict==='Likely Authentic'?'ok':r.verdict==='Suspicious'?'bad':'warn'}
+function vVerdictText(v){return({'Likely Authentic':L('Likely authentic','น่าจะเป็นของแท้'),'Needs Manual Review':L('Not sure. Needs a closer look','ไม่แน่ใจ ควรตรวจเพิ่ม'),'Suspicious':L('Looks suspicious','น่าสงสัย'),'Likely Counterfeit':L('Likely counterfeit','น่าจะเป็นของปลอม')})[v]||v}
+function vTone(r){return r.verdict==='Likely Authentic'?'ok':(r.verdict==='Suspicious'||r.verdict==='Likely Counterfeit')?'bad':'warn'}
+function vCT(c){return state.lang==='th'&&c.title_th?c.title_th:c.title}
 function vStatCls(s){return s==='authentic'?'ok':s==='suspicious'?'bad':'warn'}
 function vStatIcon(s){return s==='authentic'?'✓':s==='suspicious'?'✕':'?'}
 function vStatText(s){return s==='authentic'?L('Looks authentic','ดูเป็นของแท้'):s==='suspicious'?L('Looks fake','ดูเหมือนของปลอม'):L('Not sure','ไม่แน่ใจ')}
@@ -263,7 +264,7 @@ function spreadPins(list){const a=list.map(c=>({...c})).sort((p,q)=>p.y-q.y),gap
   for(let i=1;i<a.length;i++)if(a[i].y-a[i-1].y<gap)a[i].y=a[i-1].y+gap;
   for(let i=a.length-1;i>=0;i--)a[i].y=Math.min(a[i].y,92-gap*(a.length-1-i));
   for(let i=0;i<a.length;i++){a[i].y=Math.max(a[i].y,6+gap*i)}return a}
-function vPin(c,i){return `<div class="pin ${vStatCls(c.status)}" style="left:${c.x}%;top:${c.y}%;--i:${i}"><span class="dot">${vStatIcon(c.status)}</span><button class="lab" onclick="openFinding('${c.id}')" aria-label="${esc(c.title)}"><span>${esc(c.title)}</span><em>i</em></button></div>`}
+function vPin(c,i){return `<div class="pin ${vStatCls(c.status)}" style="left:${c.x}%;top:${c.y}%;--i:${i}"><span class="dot">${vStatIcon(c.status)}</span><button class="lab" onclick="openFinding('${c.id}')" aria-label="${esc(vCT(c))}"><span>${esc(vCT(c))}</span><em>i</em></button></div>`}
 function verifyResultPage(){
   const r=state.vResult,crit=r.criteria||[],side=state.vSide,tone=vTone(r),scored=r.scored!==false,url=state.vUrls[side]||state.vUrls.front,ar=state.vAR[side]||state.vAR.front||.647;
   const n=s=>crit.filter(c=>c.status===s).length,ns=s=>crit.filter(c=>c.side===s).length,pins=spreadPins(crit.filter(c=>c.side===side)),pct=Math.max(0,Math.min(100,Math.round(r.confidence||0)));
@@ -289,8 +290,8 @@ function vSheet(html){closeSheet();const w=document.createElement('div');w.class
 function closeSheet(){const w=document.getElementById('vSheet');if(w)w.remove()}
 function vScoreText(c){return state.vResult&&state.vResult.scored!==false&&c.score!=null?` · ${L('Score','คะแนน')} ${c.score}%`:''}
 function openFinding(id){const c=(state.vResult.criteria||[]).find(x=>x.id===id);if(!c)return;
-  vSheet(`<div class="fs"><h3>${esc(c.title)}</h3><span class="chip2 ${vStatCls(c.status)}">${vStatIcon(c.status)} ${vStatText(c.status)}${vScoreText(c)}</span><p class="${c.detail?'':'none'}">${c.detail?esc(c.detail):L('No extra detail for this one.','ไม่มีรายละเอียดเพิ่มเติม')}</p><button class="close" onclick="closeSheet()">${L('Got it','เข้าใจแล้ว')}</button></div>`)}
+  vSheet(`<div class="fs"><h3>${esc(vCT(c))}</h3><span class="chip2 ${vStatCls(c.status)}">${vStatIcon(c.status)} ${vStatText(c.status)}${vScoreText(c)}</span><p class="${c.detail?'':'none'}">${c.detail?esc(c.detail):L('No extra detail for this one.','ไม่มีรายละเอียดเพิ่มเติม')}</p><button class="close" onclick="closeSheet()">${L('Got it','เข้าใจแล้ว')}</button></div>`)}
 function openAllFindings(){const crit=state.vResult.criteria||[];
-  const groups=[['suspicious','bad'],['unsure','warn'],['authentic','ok']].map(([st,cls])=>{const l=crit.filter(c=>c.status===st);return l.length?`<div class="fl-h"><i style="background:var(--${cls})"></i>${vStatText(st)} (${l.length})</div>`+l.map(c=>`<div class="fl"><button onclick="this.parentNode.classList.toggle('open')"><span>${esc(c.title)}</span><small>${state.vResult.scored!==false&&c.score!=null?c.score+'%':''}</small></button><div class="d">${esc(c.detail||L('No extra detail for this one.','ไม่มีรายละเอียดเพิ่มเติม'))}</div></div>`).join(''):''}).join('');
+  const groups=[['suspicious','bad'],['unsure','warn'],['authentic','ok']].map(([st,cls])=>{const l=crit.filter(c=>c.status===st);return l.length?`<div class="fl-h"><i style="background:var(--${cls})"></i>${vStatText(st)} (${l.length})</div>`+l.map(c=>`<div class="fl"><button onclick="this.parentNode.classList.toggle('open')"><span>${esc(vCT(c))}</span><small>${state.vResult.scored!==false&&c.score!=null?c.score+'%':''}</small></button><div class="d">${esc(c.detail||L('No extra detail for this one.','ไม่มีรายละเอียดเพิ่มเติม'))}</div></div>`).join(''):''}).join('');
   vSheet(`<div class="fs">${groups||`<p class="none">${L('No detailed findings this time.','ไม่มีรายละเอียดผลตรวจครั้งนี้')}</p>`}<p class="disc">${L('This is an AI-assisted risk check, not a guarantee. If you are unsure, ask for a human review.','นี่คือการตรวจความเสี่ยงด้วย AI ไม่ใช่การรับรอง หากไม่แน่ใจ โปรดขอให้เจ้าหน้าที่ตรวจ')}</p><button class="close" onclick="closeSheet()">${L('Close','ปิด')}</button></div>`)}
 window.addEventListener('resize',()=>{if(state.page==='verify'&&state.vView==='result')layoutPins()});

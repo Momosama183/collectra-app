@@ -1,6 +1,10 @@
 from __future__ import annotations
 import os, json, base64, urllib.request, re, shutil, subprocess, tempfile
 from pathlib import Path
+try:
+    from services import web_checker
+except ImportError:  # run from inside services/
+    import web_checker
 
 
 def _read_env_file(root: Path):
@@ -131,9 +135,11 @@ SYSTEM_PROMPT_VERIFY = """You are Collectra's AI-assisted authenticity risk-scre
 collectible-card marketplace (K-pop and T-pop photo cards). You do NOT guarantee authenticity — this is a \
 risk screen, and every result should be traceable to specific visual evidence.
 
-The seller/buyer submits two views of the SAME physical card:
+The seller/buyer submits four views of the SAME physical card:
 1. front — full front, flat and centered
 2. back — full back, all corners visible
+3. edges_corners — close-up of the borders and corner shapes
+4. surface_logo_foil — close-up of surface texture, print detail, logo placement, or foil
 
 You may also receive up to three verified reference images of the same card/set — treat these as ground \
 truth for direct comparison when present.
@@ -165,16 +171,6 @@ Criteria:
 8. front_back_consistency — do the front and back plausibly belong to the same official release (matching \
    era/company/print style), with no signs the two sides were photographed from different cards?
 
-## Where to point
-
-The photos you receive are already cropped to just the card, so (0,0) is the card's top-left corner and \
-(100,100) its bottom-right. For EACH criterion also give:
-- "title": 2-4 plain words a fan would understand that name what you actually see ("Clean corners", \
-  "Soft, dotted print", "Foil looks patchy"). No jargon, no numbers.
-- "side": "front" or "back" — whichever photo shows the evidence best.
-- "x" and "y": where on that photo the evidence is, as percent from the left and from the top.
-Spread the pins out: no two pins on the same photo closer than about 12 points apart.
-
 ## Red flags
 
 Separately, set "major_red_flag" to true ONLY if you see at least one CLEAR, specific, unambiguous sign of \
@@ -191,14 +187,14 @@ references were provided, omit this field entirely — do not guess at how a car
 Respond with ONLY a JSON object, no markdown fences, no preamble:
 {
   "scores": {
-    "proportions": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
-    "borders": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
-    "corners": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
-    "print_quality": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
-    "color_accuracy": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
-    "logo_text": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
-    "surface_consistency": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
-    "front_back_consistency": {"reasoning": "<one sentence>", "title": "<2-4 words>", "side": "front|back", "x": <0-100>, "y": <0-100>, "score": <0-100>},
+    "proportions": {"reasoning": "<one sentence>", "score": <0-100>},
+    "borders": {"reasoning": "<one sentence>", "score": <0-100>},
+    "corners": {"reasoning": "<one sentence>", "score": <0-100>},
+    "print_quality": {"reasoning": "<one sentence>", "score": <0-100>},
+    "color_accuracy": {"reasoning": "<one sentence>", "score": <0-100>},
+    "logo_text": {"reasoning": "<one sentence>", "score": <0-100>},
+    "surface_consistency": {"reasoning": "<one sentence>", "score": <0-100>},
+    "front_back_consistency": {"reasoning": "<one sentence>", "score": <0-100>},
     "reference_match_score": <0-100, omit key entirely if no references given>
   },
   "major_red_flag": true | false,
@@ -297,6 +293,8 @@ class AIService:
 
     @property
     def provider_name(self):
+        if web_checker.enabled():
+            return 'collectra-web:' + '>'.join(web_checker.provider_chain())
         return 'anthropic' if self.key else 'local-photo-quality'
 
     def _call_claude(self, system: str, content: list, max_tokens: int = 2000):
@@ -325,73 +323,6 @@ class AIService:
     # Fixed weights for the 8 scored criteria — tuned so print quality (the strongest signal of a
     # screen-recapture/reprint) and logo/text placement carry the most weight. Computed in code, not
     # left to the model to self-aggregate, so results stay consistent run-to-run.
-    # (title if authentic, title if unsure, title if suspicious, default side, default x, default y)
-    _CRITERIA_META = {
-        'proportions': ('Correct card shape', 'Shape hard to judge', 'Shape looks off', 'front', 50, 52),
-        'borders': ('Even borders', 'Borders hard to judge', 'Uneven borders', 'front', 50, 6),
-        'corners': ('Clean corners', 'Corners unclear', 'Rough corners', 'front', 10, 9),
-        'print_quality': ('Sharp, clean print', 'Print hard to judge', 'Print looks reprinted', 'front', 50, 30),
-        'color_accuracy': ('True colors', 'Colors hard to judge', 'Colors look off', 'front', 50, 74),
-        'logo_text': ('Logo and text match', 'Text hard to read', 'Logo or text looks off', 'back', 50, 22),
-        'surface_consistency': ('Even surface finish', 'Finish unclear', 'Patchy surface', 'back', 74, 50),
-        'front_back_consistency': ('Front and back match', 'Sides hard to match', "Sides don't match", 'back', 50, 78),
-        'reference_match': ('Matches the official card', 'Partly matches official', 'Differs from official', 'front', 50, 92),
-    }
-
-    @staticmethod
-    def _status_of(score) -> str:
-        return 'authentic' if score >= 70 else ('unsure' if score >= 45 else 'suspicious')
-
-    @classmethod
-    def _build_criteria(cls, avg_scores: dict, last_raw: dict, has_reference: bool) -> list:
-        """The list the website draws on top of the card: one finding per criterion with a short title,
-        a colour status (authentic = green, unsure = yellow, suspicious = red), a position on the card
-        (percent from left/top of the cropped photo) and the longer explanation for the Details button."""
-        out = []
-        keys = list(cls._VERIFY_WEIGHTS.keys()) + (['reference_match'] if has_reference and 'reference_match_score' in avg_scores else [])
-        for key in keys:
-            score = avg_scores.get('reference_match_score' if key == 'reference_match' else key, 50)
-            status = cls._status_of(score)
-            ok_t, unsure_t, bad_t, side, x, y = cls._CRITERIA_META[key]
-            default_title = {'authentic': ok_t, 'unsure': unsure_t, 'suspicious': bad_t}[status]
-            entry = last_raw.get('reference_match' if key == 'reference_match' else key, {}) if isinstance(last_raw, dict) else {}
-            entry = entry if isinstance(entry, dict) else {}
-            title = str(entry.get('title') or '').strip()
-            # only trust the model's own title if it is short and its verdict agrees with the averaged one
-            if not title or len(title) > 40 or cls._status_of(entry.get('score', score) if isinstance(entry.get('score', score), (int, float)) else score) != status:
-                title = default_title
-            if entry.get('side') in ('front', 'back'):
-                side = entry['side']
-            try:
-                if entry.get('x') is not None and entry.get('y') is not None:
-                    x, y = float(entry['x']), float(entry['y'])
-            except (TypeError, ValueError):
-                pass
-            detail = str(entry.get('reasoning') or entry.get('detail') or '').strip()[:400]
-            out.append({
-                'id': key, 'title': title, 'status': status, 'score': round(score),
-                'detail': detail, 'side': side, 'x': round(max(6, min(94, x)), 1), 'y': round(max(6, min(94, y)), 1),
-            })
-        return out
-
-    @classmethod
-    def _capture_criteria(cls, quality: dict) -> list:
-        """With no AI key we can only judge the PHOTOS (sharp, lit, big enough), never the card. These are labelled as photo checks."""
-        out = []
-        for side, q in quality.items():
-            issues = ' '.join(q.get('issues', []))
-            sharp_ok = 'blurry' not in issues and 'Resolution' not in issues
-            light_ok = 'dark' not in issues and 'overexposed' not in issues
-            out.append({'id': f'{side}_sharp', 'title': 'Sharp photo' if sharp_ok else ('Photo is blurry' if 'blurry' in issues else 'Photo is small'),
-                        'status': 'authentic' if sharp_ok else 'unsure', 'score': 100 if sharp_ok else 50,
-                        'detail': 'Photo-quality check only. This is not a verdict on the card.' if sharp_ok else next((i for i in q.get('issues', []) if 'blurry' in i or 'Resolution' in i), ''),
-                        'side': side, 'x': 50, 'y': 36})
-            out.append({'id': f'{side}_light', 'title': 'Good lighting' if light_ok else ('Too dark' if 'dark' in issues else 'Glare or too bright'),
-                        'status': 'authentic' if light_ok else 'unsure', 'score': 100 if light_ok else 50,
-                        'detail': 'Photo-quality check only. This is not a verdict on the card.' if light_ok else next((i for i in q.get('issues', []) if 'dark' in i or 'overexposed' in i), ''),
-                        'side': side, 'x': 50, 'y': 72})
-        return out
-
     _VERIFY_WEIGHTS = {
         'proportions': 0.12, 'borders': 0.12, 'corners': 0.10, 'print_quality': 0.18,
         'color_accuracy': 0.12, 'logo_text': 0.14, 'surface_consistency': 0.12, 'front_back_consistency': 0.10,
@@ -409,12 +340,17 @@ class AIService:
         return sum(weight * avg_scores.get(key, 50) for key, weight in w.items())
 
     # ---------------------------------------------------------------- photo verify
-    def verify(self, front: Path, back: Path, category: str, card_name: str, refs: list[Path]):
-        submitted = {'front': front, 'back': back}
+    def verify(self, front: Path, back: Path, edges: Path | None, surface: Path | None, category: str, card_name: str, refs: list[Path]):
+        submitted = {k: v for k, v in {'front': front, 'back': back, 'edges_corners': edges, 'surface_logo_foil': surface}.items() if v}  # edges/surface are optional
         quality = {name: local_quality(path) for name, path in submitted.items()}
         all_issues = []
         for q in quality.values():
             all_issues += q.get('issues', [])
+
+        # Collectra web AI (improved prompt, 4-level verdict, lomo rule, reference cards, code image matching).
+        # Set COLLECTRA_WEB_AI=off in .env to use the older built-in Claude path below instead.
+        if web_checker.enabled():
+            return web_checker.verify(front, back, quality, all_issues, list(submitted.keys()), len(refs))
 
         if not self.key:
             confidence = max(35, min(65, int(sum(q.get('quality_score', 60) for q in quality.values()) / len(quality))))
@@ -423,7 +359,6 @@ class AIService:
                 'confidence': confidence,
                 'summary': 'All required card views reached the backend. A real vision provider is not configured yet, so this result checks capture quality only and does not guarantee authenticity.',
                 'details': {'photo_quality': quality, 'issues': all_issues, 'required_views_received': list(submitted.keys()), 'reference_count': len(refs)},
-                'criteria': self._capture_criteria(quality), 'scored': False,
                 'provider': self.provider_name,
             }
 
@@ -432,6 +367,12 @@ class AIService:
             {'type': 'text', 'text': 'Submitted FRONT:'}, image_to_base64_block(front),
             {'type': 'text', 'text': 'Submitted BACK:'}, image_to_base64_block(back),
         ]
+        if edges:
+            content += [{'type': 'text', 'text': 'Submitted EDGES/CORNERS detail:'}, image_to_base64_block(edges)]
+        if surface:
+            content += [{'type': 'text', 'text': 'Submitted SURFACE/LOGO/FOIL detail:'}, image_to_base64_block(surface)]
+        if not (edges and surface):
+            content.append({'type': 'text', 'text': 'The buyer did not supply every optional close-up. Judge only what was provided; do not penalise or fail the card just because a close-up is missing, but lower confidence a little.'})
         for ref in refs[:3]:
             content.append({'type': 'text', 'text': 'Verified reference image:'})
             content.append(image_to_base64_block(ref))
@@ -456,7 +397,6 @@ class AIService:
                     clean_scores['reference_match_score'] = max(0, min(100, int(scores['reference_match_score'])))
                 passes.append({
                     'scores': clean_scores,
-                    'raw': scores,
                     'major_red_flag': bool(parsed.get('major_red_flag', False)),
                     'red_flag_reason': parsed.get('red_flag_reason', ''),
                     'summary': parsed.get('summary', ''),
@@ -501,15 +441,11 @@ class AIService:
             warnings = list(dict.fromkeys(warnings + notes))[:7]
             summary = passes[-1]['summary'] or 'AI screening completed.'
 
-            criteria = self._build_criteria(avg_scores, passes[-1].get('raw', {}), has_reference)
             return {
                 'verdict': verdict,
                 'confidence': confidence,
                 'summary': summary,
-                'criteria': criteria,
-                'scored': True,
                 'details': {
-                    'criteria': criteria,
                     'photo_quality': quality,
                     'checks': checks,
                     'warnings': warnings,
@@ -527,7 +463,6 @@ class AIService:
                 'confidence': 45,
                 'summary': 'The AI service could not complete this check, so the card was sent to manual review.',
                 'details': {'photo_quality': quality, 'issues': all_issues, 'error': str(e), 'required_views_received': list(submitted.keys()), 'reference_count': len(refs)},
-                'criteria': self._capture_criteria(quality), 'scored': False,
                 'provider': 'anthropic-error',
             }
 
@@ -719,7 +654,7 @@ confidence >= 70 -> "Verified" (plausible real slip); 40-69 -> "Needs Review"; <
         if not self.key:
             m = message.lower()
             if 'verify' in m or 'real' in m or 'authentic' in m:
-                return 'Open Verify Card and upload a clear photo of the front and the back of the card. If the result is uncertain, request human review.'
+                return 'Open Verify Card and follow all four required photo steps: front, back, edges/corners, and surface/logo/foil detail. If the result is uncertain, request human review.'
             if 'order' in m or 'track' in m:
                 return 'Open Profile → Orders to see your order status, payment slip, tracking, packing evidence, and unboxing evidence.'
             if 'seller' in m or 'sell' in m:

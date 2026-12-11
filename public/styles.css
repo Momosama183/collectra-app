@@ -191,3 +191,13 @@ body{background:linear-gradient(180deg,#EEF5FF 0%,#FFFDF4 46%,#FFF6CF 100%)}
 @media(min-width:851px){.on-vr .app-shell{padding-bottom:30px}}
 
 @media(max-height:740px) and (max-width:850px){.ov-sum{display:none}.ring{width:68px;height:68px}.ring b{font-size:20px}.ring small{display:none}.ov-verdict{font-size:18px}.vr-overall{padding:12px 14px 14px}.ov-actions .main{min-height:46px;padding:11px}.vr-legend{font-size:13px}.pin .lab{font-size:12.5px;padding:5px 5px 5px 9px;white-space:nowrap}.pin .lab i{display:none}}
+
+/* ---- trust layer ---- */
+.tr-head{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+.tr-ring{position:relative;width:92px;height:92px;flex:none}.tr-ring svg{width:100%;height:100%;display:block}.tr-v{position:absolute;inset:0;display:grid;place-content:center;text-align:center;line-height:1}.tr-v b{font-size:26px}.tr-v small{font-size:11px;color:var(--muted)}
+.tr-chip{display:inline-block;font-size:12px;font-weight:700;padding:3px 10px;border-radius:99px;background:#eef2fa;color:var(--ink);vertical-align:middle}.tr-chip.ok{background:#dff5ea;color:#12663f}.tr-chip.warn{background:#fff1c4;color:#7a5a00}.tr-chip.bad{background:#fde2e2;color:#a02424}
+.tr-parts{display:flex;flex-direction:column;gap:8px;margin:14px 0}.tr-part{display:grid;grid-template-columns:150px 1fr 54px;gap:10px;align-items:center;font-size:14px}.tr-bar{height:8px;background:#e3ebf8;border-radius:99px;overflow:hidden}.tr-bar i{display:block;height:100%;background:var(--blue);border-radius:99px}.tr-num{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
+.tr-link{display:grid;grid-template-columns:100px 1fr auto;gap:10px;align-items:center}.tr-link code{font-size:12px;overflow-wrap:anywhere;background:#fff;border:1px solid #e1e8f5;border-radius:10px;padding:8px 10px}
+.tr-table{display:flex;flex-direction:column}.tr-row{display:grid;grid-template-columns:1fr auto auto;gap:14px;padding:9px 0;border-bottom:1px solid #e7eef9;font-size:14px}
+.tr-scrim{position:fixed;inset:0;background:rgba(43,27,25,.55);z-index:60;display:grid;place-items:center;padding:16px}.tr-modal{background:#fff;border-radius:22px;padding:22px;width:min(480px,100%);max-height:90vh;overflow:auto}
+@media(max-width:560px){.tr-part{grid-template-columns:110px 1fr 46px}.tr-link{grid-template-columns:1fr}}

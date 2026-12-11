@@ -228,6 +228,33 @@ def init_db():
         provider TEXT DEFAULT 'local',
         created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS link_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        store_id INTEGER NOT NULL,
+        src TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_link_events_store ON link_events(store_id, src, kind);
+    CREATE TABLE IF NOT EXISTS reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        store_id INTEGER NOT NULL,
+        product_id INTEGER,
+        reporter TEXT DEFAULT '',
+        reason TEXT NOT NULL,
+        note TEXT DEFAULT '',
+        status TEXT DEFAULT 'open',
+        outcome TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        due_at TEXT NOT NULL,
+        resolved_at TEXT DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS strikes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        store_id INTEGER NOT NULL,
+        what TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS reference_cards (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         category TEXT NOT NULL,
@@ -271,6 +298,9 @@ def init_db():
         ('id_ai_json', "TEXT DEFAULT ''"), ('reset_requested_at', "TEXT DEFAULT ''"),
     ]:
         _ensure_column(cur, 'sellers', col, definition)
+
+    _ensure_column(cur, 'stores', 'suspended', 'INTEGER DEFAULT 0')
+    _ensure_column(cur, 'products', 'removed', 'INTEGER DEFAULT 0')
 
     for table in ('buyers', 'sellers'):
         if _ensure_column(cur, table, 'email_verified', 'INTEGER DEFAULT 0'):

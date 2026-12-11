@@ -95,6 +95,58 @@ def store_with_rating(row, con):
     return d
 
 
+# ---------------- trust layer (phase 1: no money handled) ----------------
+CAP_PRICE=1000      # a new seller may list items up to this price (THB) ...
+CAP_ORDERS=5        # ... until this many orders have shipped
+REPORT_SLA_HOURS=24
+REPORT_REASONS=('fake','not_as_described','no_shipment','other')
+SRC_RE=re.compile(r'^[a-z0-9_-]{1,20}$')
+TRACK_LOG={}; REPORT_LOG={}
+
+def shipped_orders(con,store_id):
+    return con.execute('''SELECT COUNT(DISTINCT o.id) c FROM orders o JOIN order_items oi ON oi.order_id=o.id
+        JOIN products p ON p.id=oi.product_id WHERE p.store_id=? AND o.payment_status!='pending' AND o.tracking_number!=''
+        ''',(store_id,)).fetchone()['c']
+
+def months_since(iso):
+    try:
+        t=datetime.fromisoformat(iso)
+        if t.tzinfo is None: t=t.replace(tzinfo=timezone.utc)
+        return max(0,(datetime.now(timezone.utc)-t).days/30.0)
+    except Exception: return 0
+
+def trust_for(st,con):
+    """Trust score 0-100 built only from facts we hold. Weights: identity 30, shipped orders 30 (full at 30),
+    reviews 25 (scaled by count up to 5), no strikes 10 (-5 each), shop age 5 (full at 6 months)."""
+    sid=st['id']
+    sel=con.execute("SELECT 1 FROM sellers WHERE store_id=? AND status='approved' AND email_verified=1",(sid,)).fetchone()
+    orders=shipped_orders(con,sid)
+    rv=con.execute('SELECT AVG(rating) a, COUNT(*) c FROM reviews WHERE store_id=?',(sid,)).fetchone()
+    avg=rv['a'] or 0; cnt=rv['c'] or 0
+    strikes=con.execute('SELECT COUNT(*) c FROM strikes WHERE store_id=?',(sid,)).fetchone()['c']
+    parts=[('identity',30 if (sel and st['verified']) else 0,30),
+           ('sales',min(orders,30)/30*30,30),
+           ('reviews',(max(0,(avg-3)/2)*25*min(1,cnt/5)) if cnt else 0,25),
+           ('clean',max(0,10-5*strikes),10),
+           ('age',min(months_since(st['created_at']),6)/6*5,5)]
+    total=round(sum(x[1] for x in parts))
+    suspended=bool(st['suspended']) if 'suspended' in st.keys() else False
+    tier='suspended' if suspended else ('unverified' if not parts[0][1] else ('high' if total>=75 else 'ok' if total>=50 else 'new'))
+    return {'total':total,'tier':tier,'orders':orders,'strikes':strikes,'new_seller':orders<CAP_ORDERS,'cap_price':CAP_PRICE,'cap_orders':CAP_ORDERS,
+            'parts':[{'key':k,'score':round(v,1),'max':m} for k,v,m in parts]}
+
+def link_stats(con,store_id=None):
+    q='SELECT store_id,src,kind,COUNT(*) c FROM link_events'+(' WHERE store_id=?' if store_id else '')+' GROUP BY store_id,src,kind'
+    out={}
+    for r in con.execute(q,(store_id,) if store_id else ()).fetchall():
+        o=out.setdefault(r['src'],{'src':r['src'],'views':0,'orders':0}); o['views' if r['kind']=='view' else 'orders']+=r['c']
+    return sorted(out.values(),key=lambda x:-x['views'])
+
+def rate_ok(log,key,limit,window=3600):
+    now=time.time(); log[key]=[t for t in log.get(key,[]) if t>now-window]
+    if len(log[key])>=limit: return False
+    log[key].append(now); return True
+
 # ---------------- seller accounts ----------------
 LOGIN_FAILS={}          # "email|ip" -> [count, locked_until]
 MAX_FAILS=5; LOCK_SECONDS=300
@@ -368,15 +420,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path=='/api/health': return self.send_json({'ok':True,'ai_provider':getattr(AI,'provider_name','custom')})
             if path=='/api/stores':
-                rows=con.execute('SELECT * FROM stores ORDER BY verified DESC, id DESC').fetchall(); return self.send_json([public_store(store_with_rating(r,con)) for r in rows])
+                rows=con.execute('SELECT * FROM stores ORDER BY verified DESC, id DESC').fetchall()
+                out=[]
+                for r in rows:
+                    d=public_store(store_with_rating(r,con)); d['trust']=trust_for(r,con); out.append(d)
+                return self.send_json(out)
             if path=='/api/store':
                 sid=int(q.get('id',['0'])[0]); st=con.execute('SELECT * FROM stores WHERE id=?',(sid,)).fetchone()
                 if not st: return self.send_json({'error':'Store not found'},404)
-                data=public_store(store_with_rating(st,con)); data['reviews']=[{'rating':r['rating'],'text':r['text'],'created_at':r['created_at'],'author':display_name(r['full_name'])} for r in con.execute("SELECT r.rating,r.text,r.created_at,b.full_name FROM reviews r LEFT JOIN buyers b ON ('buyer:'||b.id)=r.device_id WHERE r.store_id=? ORDER BY r.id DESC",(sid,)).fetchall()]
-                data['products']=[product_with_store(r,con) for r in con.execute('SELECT * FROM products WHERE store_id=? ORDER BY id DESC',(sid,)).fetchall()]
+                data=public_store(store_with_rating(st,con)); data['trust']=trust_for(st,con); data['reviews']=[{'rating':r['rating'],'text':r['text'],'created_at':r['created_at'],'author':display_name(r['full_name'])} for r in con.execute("SELECT r.rating,r.text,r.created_at,b.full_name FROM reviews r LEFT JOIN buyers b ON ('buyer:'||b.id)=r.device_id WHERE r.store_id=? ORDER BY r.id DESC",(sid,)).fetchall()]
+                data['products']=[] if st['suspended'] else [product_with_store(r,con) for r in con.execute('SELECT * FROM products WHERE store_id=? AND removed=0 ORDER BY id DESC',(sid,)).fetchall()]
                 return self.send_json(data)
             if path=='/api/products':
-                rows=con.execute('SELECT * FROM products WHERE stock>0 ORDER BY id ASC').fetchall(); return self.send_json([product_with_store(r,con) for r in rows])
+                rows=con.execute('SELECT p.* FROM products p JOIN stores s ON s.id=p.store_id WHERE p.stock>0 AND p.removed=0 AND s.suspended=0 ORDER BY p.id ASC').fetchall(); return self.send_json([product_with_store(r,con) for r in rows])
             if path=='/api/favorites':
                 device=self.buyer_owner(con)
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
@@ -403,7 +459,8 @@ class Handler(BaseHTTPRequestHandler):
                 auth=self.seller_auth(con)
                 if not auth: return self.send_json({'error':'Please log in as a seller'},401)
                 sel,st=auth
-                return self.send_json({'ok':True,'seller':{'email':sel['email'],'full_name':sel['full_name']},'store':public_store(store_with_rating(st,con))})
+                store=public_store(store_with_rating(st,con)); store['trust']=trust_for(st,con)
+                return self.send_json({'ok':True,'seller':{'email':sel['email'],'full_name':sel['full_name']},'store':store,'links':link_stats(con,st['id'])})
             if path=='/api/seller-orders':
                 auth=self.seller_auth(con)
                 if not auth: return self.send_json({'error':'Please log in as a seller'},401)
@@ -446,7 +503,12 @@ class Handler(BaseHTTPRequestHandler):
                 verifs=[dict(r) for r in con.execute('SELECT * FROM verification_results ORDER BY id DESC LIMIT 50').fetchall()]
                 stores=[public_store(store_with_rating(r,con)) for r in con.execute('SELECT * FROM stores ORDER BY id DESC').fetchall()]
                 refs=[dict(r) for r in con.execute('SELECT * FROM reference_cards ORDER BY id DESC LIMIT 50').fetchall()]
-                return self.send_json({'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs})
+                for stp,r in zip(stores,con.execute('SELECT * FROM stores ORDER BY id DESC').fetchall()): stp['trust']=trust_for(r,con)
+                reports=[dict(r) for r in con.execute('''SELECT r.*,s.name store_name,p.title product_title FROM reports r LEFT JOIN stores s ON s.id=r.store_id
+                    LEFT JOIN products p ON p.id=r.product_id ORDER BY (r.status='open') DESC, r.due_at ASC, r.id DESC LIMIT 100''').fetchall()]
+                for r in reports: r.pop('reporter',None)
+                strikes=[dict(r) for r in con.execute('SELECT k.*,s.name store_name FROM strikes k LEFT JOIN stores s ON s.id=k.store_id ORDER BY k.id DESC LIMIT 100').fetchall()]
+                return self.send_json({'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso()})
             return self.send_json({'error':'Unknown endpoint'},404)
         finally: con.close()
     def api_post(self,path):
@@ -706,9 +768,14 @@ class Handler(BaseHTTPRequestHandler):
                 for item in items:
                     pid=int(item['product_id']); qty=max(1,int(item.get('qty',1))); p=con.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
                     if not p or p['stock']<qty: con.rollback(); return self.send_json({'error':f'Not enough stock for product {pid}'},409)
+                    if p['removed'] or con.execute('SELECT suspended FROM stores WHERE id=?',(p['store_id'],)).fetchone()['suspended']: con.rollback(); return self.send_json({'error':'This item is no longer available'},409)
                     total+=p['price']*qty; resolved.append((p,qty)); con.execute('UPDATE products SET stock=stock-? WHERE id=?',(qty,pid))
                 con.execute('INSERT INTO orders(device_id,total,address_id,status,payment_status,created_at) VALUES(?,?,?,?,?,?)',(device,total,address_id,'Awaiting Payment','pending',now_iso())); oid=con.execute('SELECT last_insert_rowid() id').fetchone()['id']
                 for p,qty in resolved: con.execute('INSERT INTO order_items(order_id,product_id,title,qty,unit_price) VALUES(?,?,?,?,?)',(oid,p['id'],p['title'],qty,p['price']))
+                srcmap=d.get('src') if isinstance(d.get('src'),dict) else {}
+                for sid_ in {p['store_id'] for p,_ in resolved}:
+                    sv=str(srcmap.get(str(sid_),''))
+                    if SRC_RE.match(sv): con.execute('INSERT INTO link_events(store_id,src,kind,created_at) VALUES(?,?,?,?)',(sid_,sv,'order',now_iso()))
                 con.commit(); return self.send_json({'ok':True,'order_id':oid,'total':round(total,2)})
             if path=='/api/evidence-step-check':
                 if not (self.buyer_owner(con) or self.seller_auth(con)): return self.send_json({'error':NEED_LOGIN},401)
@@ -799,6 +866,12 @@ class Handler(BaseHTTPRequestHandler):
                 fields,files=parse_multipart(self); auth=self.seller_auth(con)
                 if not auth: return self.send_json({'error':'Please log in as a seller to list items'},401)
                 sel,st=auth
+                if st['suspended']: return self.send_json({'error':'This shop is suspended while Collectra reviews a report. Contact support.'},403)
+                try: price_in=float(fields.get('price','0'))
+                except ValueError: return self.send_json({'error':'Price must be a number'},400)
+                if price_in<=0: return self.send_json({'error':'Price must be more than 0'},400)
+                if price_in>CAP_PRICE and shipped_orders(con,st['id'])<CAP_ORDERS:
+                    return self.send_json({'error':f'New sellers can list items up to {CAP_PRICE} THB until {CAP_ORDERS} orders have shipped. ผู้ขายใหม่ลงขายได้ไม่เกิน {CAP_PRICE} บาทต่อชิ้น จนกว่าจะจัดส่งครบ {CAP_ORDERS} ออเดอร์'},400)
                 image_url=''
                 if 'image' in files:
                     fn,blob,_=files['image']; _,image_url=save_upload(fn,blob)
@@ -845,6 +918,48 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute('''INSERT INTO verification_results(device_id,category,card_name,verdict,confidence,summary,details_json,front_url,back_url,edges_url,surface_url,provider,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                     (device,category,card_name,result['verdict'],result['confidence'],result['summary'],json.dumps(result['details']),saved['front'][1],saved['back'][1],saved['edges'][1] if 'edges' in saved else '',saved['surface'][1] if 'surface' in saved else '',result['provider'],now_iso()))
                 con.commit(); return self.send_json(result)
+            if path=='/api/track':
+                d=self.read_json(); src=str(d.get('src',''))
+                if not SRC_RE.match(src) or not rate_ok(TRACK_LOG,self.client_ip(),120): return self.send_json({'ok':True})
+                st=con.execute('SELECT 1 FROM stores WHERE id=?',(int(d.get('store_id',0) or 0),)).fetchone()
+                if st: con.execute('INSERT INTO link_events(store_id,src,kind,created_at) VALUES(?,?,?,?)',(int(d['store_id']),src,'view',now_iso())); con.commit()
+                return self.send_json({'ok':True})
+            if path=='/api/report':
+                d=self.read_json(); sid=int(d.get('store_id',0) or 0)
+                st=con.execute('SELECT * FROM stores WHERE id=?',(sid,)).fetchone()
+                if not st: return self.send_json({'error':'Shop not found'},404)
+                who=self.buyer_owner(con) or ('ip:'+sha(self.client_ip())[:12])
+                if not rate_ok(REPORT_LOG,who,5): return self.send_json({'error':'You have sent several reports in the last hour. Please wait a little.'},429)
+                reason=str(d.get('reason','other')); reason=reason if reason in REPORT_REASONS else 'other'
+                pid=d.get('product_id'); pid=int(pid) if pid else None
+                if pid and not con.execute('SELECT 1 FROM products WHERE id=? AND store_id=?',(pid,sid)).fetchone(): pid=None
+                note=(d.get('note') or '').strip()[:800]
+                due=datetime.fromtimestamp(time.time()+REPORT_SLA_HOURS*3600,timezone.utc).isoformat(timespec='seconds')
+                con.execute('INSERT INTO reports(store_id,product_id,reporter,reason,note,created_at,due_at) VALUES(?,?,?,?,?,?,?)',(sid,pid,who,reason,note,now_iso(),due))
+                con.commit(); return self.send_json({'ok':True,'due_at':due})
+            if path=='/api/admin/report-decision':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); rp=con.execute('SELECT * FROM reports WHERE id=?',(int(d.get('id',0) or 0),)).fetchone()
+                if not rp: return self.send_json({'error':'Report not found'},404)
+                if rp['status']!='open': return self.send_json({'error':'Already decided'},409)
+                act=d.get('action'); label={'remove':'Listing removed','suspend':'Shop suspended','dismiss':'Report dismissed'}.get(act)
+                if not label: return self.send_json({'error':'Unknown action'},400)
+                if act=='remove':
+                    if not rp['product_id']: return self.send_json({'error':'This report is about the whole shop. Suspend the shop or dismiss it.'},400)
+                    con.execute('UPDATE products SET removed=1 WHERE id=?',(rp['product_id'],))
+                    t=con.execute('SELECT title FROM products WHERE id=?',(rp['product_id'],)).fetchone()
+                    con.execute('INSERT INTO strikes(store_id,what,created_at) VALUES(?,?,?)',(rp['store_id'],'Listing removed: '+(t['title'] if t else str(rp['product_id'])),now_iso()))
+                if act=='suspend':
+                    con.execute('UPDATE stores SET suspended=1 WHERE id=?',(rp['store_id'],))
+                    con.execute('INSERT INTO strikes(store_id,what,created_at) VALUES(?,?,?)',(rp['store_id'],'Shop suspended after report',now_iso()))
+                con.execute("UPDATE reports SET status='done',outcome=?,resolved_at=? WHERE id=?",(label,now_iso(),rp['id']))
+                con.commit(); return self.send_json({'ok':True,'outcome':label})
+            if path=='/api/admin/store-suspend':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); sid=int(d.get('store_id',0) or 0)
+                if not con.execute('SELECT 1 FROM stores WHERE id=?',(sid,)).fetchone(): return self.send_json({'error':'Shop not found'},404)
+                con.execute('UPDATE stores SET suspended=? WHERE id=?',(1 if d.get('suspended') else 0,sid)); con.commit()
+                return self.send_json({'ok':True})
             if path=='/api/admin/seller-decision':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
                 d=self.read_json(); sid=int(d['seller_id']); sel=con.execute('SELECT * FROM sellers WHERE id=?',(sid,)).fetchone()

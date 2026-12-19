@@ -147,6 +147,84 @@ def rate_ok(log,key,limit,window=3600):
     if len(log[key])>=limit: return False
     log[key].append(now); return True
 
+# ---------------- phase 2: profiles, addresses, chat, PromptPay QR ----------------
+try:
+    import segno
+except Exception:
+    segno=None
+import io
+from PIL import Image, ImageOps
+Image.MAX_IMAGE_PIXELS=40_000_000
+
+def crc16_ccitt(data:bytes)->int:
+    crc=0xFFFF
+    for b in data:
+        crc^=b<<8
+        for _ in range(8): crc=((crc<<1)^0x1021)&0xFFFF if crc&0x8000 else (crc<<1)&0xFFFF
+    return crc
+
+def _tlv(tag,val): return f'{tag}{len(val):02d}{val}'
+
+def valid_promptpay(v):
+    """Returns the cleaned PromptPay ID (10-digit mobile number or 13-digit national/tax ID) or None."""
+    d=re.sub(r'\D','',v or '')
+    if re.fullmatch(r'0[689]\d{8}',d) or valid_thai_id(d): return d
+    return None
+
+def promptpay_payload(pid,amount):
+    """Thai QR Payment (EMVCo) string for a PromptPay mobile number or national/tax ID with a fixed amount."""
+    if len(pid)==10: acct=_tlv('01','0066'+pid[1:])
+    else: acct=_tlv('02',pid)
+    body=_tlv('00','01')+_tlv('01','12')+_tlv('29',_tlv('00','A000000677010111')+acct)+_tlv('53','764')+_tlv('54','%.2f'%amount)+_tlv('58','TH')+'6304'
+    return body+'%04X'%crc16_ccitt(body.encode())
+
+def qr_data_uri(payload):
+    if not segno: return ''
+    return segno.make(payload,error='m').svg_data_uri(scale=6,border=2)
+
+def mask_pid(pid): return (pid[:3]+'-xxx-'+pid[-4:]) if len(pid)==10 else ('x-xxxx-xxxxx-'+pid[-3:-1]+'-'+pid[-1])
+
+def public_name(b):
+    return (b['nickname'] or '').strip() or display_name(b['full_name'])
+
+def clean_text(v,maxlen,multiline=False):
+    v=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]','',str(v or '')).strip()
+    if multiline: v=re.sub(r'\n{3,}','\n\n',v)
+    else: v=re.sub(r'\s+',' ',v)
+    return v[:maxlen]
+
+def save_square_image(blob,prefix,size):
+    """Re-encode an uploaded photo as a small square JPEG (drops EXIF/location data and any non-image payload)."""
+    im=Image.open(io.BytesIO(blob)); im=ImageOps.exif_transpose(im).convert('RGB')
+    im=ImageOps.fit(im,(size,size),Image.LANCZOS)
+    fn=f'{prefix}_{secrets.token_hex(6)}.jpg'; UPLOADS.mkdir(parents=True,exist_ok=True)
+    im.save(UPLOADS/fn,'JPEG',quality=85)
+    return '/uploads/'+fn
+
+ADDR_REQ=(('label',40),('name',80),('phone',20),('line1',200),('city',80),('province',80),('postal',10))
+def addr_clean(d):
+    out={}
+    for k,m in ADDR_REQ:
+        out[k]=clean_text(d.get(k),m)
+        if not out[k]: return None,f'Please fill in: {k}'
+    out['district']=clean_text(d.get('district'),80)
+    ph=re.sub(r'[^\d+]','',out['phone'])
+    if not 8<=len(ph.lstrip('+'))<=15: return None,'Enter a valid phone number'
+    out['phone']=ph
+    if not re.fullmatch(r'\d{5}',out['postal']): return None,'Postal code must be 5 digits'
+    return out,None
+
+CHAT_LOG={}; CHAT_FLAG_LOG={}; CHAT_LAST={}
+CHAT_MAX=500
+def chat_muted(con,author):
+    r=con.execute('SELECT until FROM chat_mutes WHERE author=?',(author,)).fetchone()
+    return bool(r and r['until']>time.time())
+
+def kill_sessions(con,kind,acct_id,keep_hash=None):
+    tbl,col=('buyer_sessions','buyer_id') if kind=='buyer' else ('seller_sessions','seller_id')
+    if keep_hash: con.execute(f'DELETE FROM {tbl} WHERE {col}=? AND token_hash!=?',(acct_id,keep_hash))
+    else: con.execute(f'DELETE FROM {tbl} WHERE {col}=?',(acct_id,))
+
 # ---------------- seller accounts ----------------
 LOGIN_FAILS={}          # "email|ip" -> [count, locked_until]
 MAX_FAILS=5; LOCK_SECONDS=300
@@ -308,7 +386,7 @@ def display_name(full):
 
 def public_store(d):
     """Strip the private seller token before sending a store to a public (non-admin) endpoint."""
-    d=dict(d); d.pop('token',None); return d
+    d=dict(d); d.pop('token',None); d.pop('promptpay_id',None); return d
 
 def product_with_store(row, con):
     d=dict(row)
@@ -442,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/addresses':
                 device=self.buyer_owner(con)
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
-                return self.send_json([dict(r) for r in con.execute('SELECT * FROM addresses WHERE device_id=? ORDER BY is_default DESC,id DESC',(device,)).fetchall()])
+                return self.send_json([dict(r) for r in con.execute('SELECT * FROM addresses WHERE device_id=? AND archived=0 ORDER BY is_default DESC,id DESC',(device,)).fetchall()])
             if path=='/api/orders':
                 device=self.buyer_owner(con)
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
@@ -454,6 +532,57 @@ class Handler(BaseHTTPRequestHandler):
                 b=self.buyer_auth(con)
                 if not b: return self.send_json({'error':NEED_LOGIN},401)
                 return self.send_json({'ok':True,'buyer':{'email':b['email'],'full_name':b['full_name'],'phone':b['phone'],'email_verified':bool(b['email_verified'])}})
+            if path=='/api/chat/channels':
+                return self.send_json([dict(r) for r in con.execute('SELECT slug,name_en,name_th FROM chat_channels ORDER BY sort').fetchall()])
+            if path=='/api/chat/messages':
+                ch=q.get('channel',['general'])[0]
+                if not con.execute('SELECT 1 FROM chat_channels WHERE slug=?',(ch,)).fetchone(): return self.send_json({'error':'Unknown channel'},404)
+                try: after=int(q.get('after',['0'])[0] or 0)
+                except ValueError: after=0
+                cols='id,author,kind,name,avatar_url,text,created_at'
+                if after>0: rows=con.execute(f'SELECT {cols} FROM chat_messages WHERE channel=? AND deleted=0 AND id>? ORDER BY id LIMIT 100',(ch,after)).fetchall()
+                else: rows=list(reversed(con.execute(f'SELECT {cols} FROM chat_messages WHERE channel=? AND deleted=0 ORDER BY id DESC LIMIT 60',(ch,)).fetchall()))
+                latest=con.execute('SELECT COALESCE(MAX(id),0) m FROM chat_messages WHERE channel=?',(ch,)).fetchone()['m']
+                out=[]
+                for r in rows:
+                    d_=dict(r); kind_,_,aid_=d_['author'].partition(':'); d_['link_id']=0
+                    if kind_=='buyer' and aid_.isdigit(): d_['link_id']=int(aid_)
+                    elif kind_=='seller' and aid_.isdigit():
+                        sl=con.execute('SELECT store_id FROM sellers WHERE id=?',(int(aid_),)).fetchone(); d_['link_id']=(sl['store_id'] or 0) if sl else 0
+                    out.append(d_)
+                return self.send_json({'messages':out,'latest':latest})
+            if path=='/api/profile':
+                try: bid=int(q.get('id',['0'])[0])
+                except ValueError: bid=0
+                b=con.execute('SELECT * FROM buyers WHERE id=? AND email_verified=1',(bid,)).fetchone()
+                if not b: return self.send_json({'error':'Profile not found'},404)
+                rv=con.execute('SELECT COUNT(*) c FROM reviews WHERE device_id=?',('buyer:%d'%bid,)).fetchone()['c']
+                return self.send_json({'id':bid,'name':public_name(b),'avatar_url':b['avatar_url'],'bio':b['bio'],'fav_groups':b['fav_groups'],'joined':(b['created_at'] or '')[:7],'reviews':rv})
+            if path=='/api/me/profile':
+                b=self.buyer_auth(con)
+                if not b: return self.send_json({'error':NEED_LOGIN},401)
+                return self.send_json({'id':b['id'],'email':b['email'],'full_name':b['full_name'],'phone':b['phone'],'nickname':b['nickname'],'bio':b['bio'],'fav_groups':b['fav_groups'],'avatar_url':b['avatar_url'],'public_name':public_name(b),'email_verified':bool(b['email_verified']),'joined':(b['created_at'] or '')[:10]})
+            if path=='/api/seller/store':
+                auth=self.seller_auth(con)
+                if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                sel,st=auth
+                return self.send_json({'id':st['id'],'name':st['name'],'description':st['description'],'logo_url':st['logo_url'],'promptpay_masked':mask_pid(st['promptpay_id']) if st['promptpay_id'] else '','promptpay_set':bool(st['promptpay_id'])})
+            if path=='/api/order-pay':
+                device=self.buyer_verified_owner(con)
+                if not device: return self.send_json({'error':NEED_LOGIN},401)
+                try: oid=int(q.get('order_id',['0'])[0])
+                except ValueError: oid=0
+                o=con.execute('SELECT * FROM orders WHERE id=? AND device_id=?',(oid,device)).fetchone()
+                if not o: return self.send_json({'error':'Order not found'},404)
+                groups=[]
+                for r in con.execute('''SELECT p.store_id, SUM(oi.unit_price*oi.qty) amt FROM order_items oi JOIN products p ON p.id=oi.product_id
+                    WHERE oi.order_id=? GROUP BY p.store_id ORDER BY p.store_id''',(oid,)).fetchall():
+                    st=con.execute('SELECT id,name,promptpay_id FROM stores WHERE id=?',(r['store_id'],)).fetchone()
+                    amt=round(r['amt'],2); g={'store_id':r['store_id'],'store_name':st['name'] if st else '-','amount':amt,'configured':bool(st and st['promptpay_id'])}
+                    if g['configured'] and segno:
+                        g['qr']=qr_data_uri(promptpay_payload(st['promptpay_id'],amt)); g['payee']=mask_pid(st['promptpay_id'])
+                    groups.append(g)
+                return self.send_json({'order_id':oid,'total':round(o['total'],2),'payment_status':o['payment_status'],'groups':groups,'qr_available':bool(segno)})
             if path=='/api/seller/challenge': return self.send_json(make_challenge())
             if path=='/api/seller/me':
                 auth=self.seller_auth(con)
@@ -508,7 +637,10 @@ class Handler(BaseHTTPRequestHandler):
                     LEFT JOIN products p ON p.id=r.product_id ORDER BY (r.status='open') DESC, r.due_at ASC, r.id DESC LIMIT 100''').fetchall()]
                 for r in reports: r.pop('reporter',None)
                 strikes=[dict(r) for r in con.execute('SELECT k.*,s.name store_name FROM strikes k LEFT JOIN stores s ON s.id=k.store_id ORDER BY k.id DESC LIMIT 100').fetchall()]
-                return self.send_json({'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso()})
+                return self.send_json({'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
+                    'chat_flags':[dict(r) for r in con.execute('''SELECT f.id,f.message_id,f.reason,f.created_at,m.text,m.name,m.author,m.channel,m.deleted,
+                        (SELECT COUNT(*) FROM chat_flags f2 WHERE f2.message_id=f.message_id) n FROM chat_flags f JOIN chat_messages m ON m.id=f.message_id
+                        WHERE f.status='open' ORDER BY f.id DESC LIMIT 50''').fetchall()]})
             return self.send_json({'error':'Unknown endpoint'},404)
         finally: con.close()
     def api_post(self,path):
@@ -752,15 +884,18 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/addresses':
                 d=self.read_json(); device=self.buyer_owner(con)
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
-                is_default=1 if d.get('is_default',True) else 0
+                a,err=addr_clean(d)
+                if err: return self.send_json({'error':err},400)
+                has=con.execute('SELECT 1 FROM addresses WHERE device_id=? AND archived=0',(device,)).fetchone()
+                is_default=1 if (d.get('is_default',True) or not has) else 0
                 if is_default: con.execute('UPDATE addresses SET is_default=0 WHERE device_id=?',(device,))
                 con.execute('''INSERT INTO addresses(device_id,label,name,phone,line1,district,city,province,postal,is_default,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
-                    (device,d['label'],d['name'],d['phone'],d['line1'],d.get('district',''),d['city'],d['province'],d['postal'],is_default,now_iso()))
+                    (device,a['label'],a['name'],a['phone'],a['line1'],a['district'],a['city'],a['province'],a['postal'],is_default,now_iso()))
                 con.commit(); return self.send_json({'ok':True,'id':con.execute('SELECT last_insert_rowid() id').fetchone()['id']})
             if path=='/api/orders':
                 d=self.read_json(); items=d.get('items',[]); device=self.buyer_verified_owner(con); address_id=d.get('address_id')
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
-                if not address_id or not con.execute('SELECT 1 FROM addresses WHERE id=? AND device_id=?',(address_id,device)).fetchone():
+                if not address_id or not con.execute('SELECT 1 FROM addresses WHERE id=? AND device_id=? AND archived=0',(address_id,device)).fetchone():
                     return self.send_json({'error':'Choose one of your own delivery addresses'},400)
                 if not items: return self.send_json({'error':'Cart is empty'},400)
                 total=0; resolved=[]
@@ -918,6 +1053,155 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute('''INSERT INTO verification_results(device_id,category,card_name,verdict,confidence,summary,details_json,front_url,back_url,edges_url,surface_url,provider,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                     (device,category,card_name,result['verdict'],result['confidence'],result['summary'],json.dumps(result['details']),saved['front'][1],saved['back'][1],saved['edges'][1] if 'edges' in saved else '',saved['surface'][1] if 'surface' in saved else '',result['provider'],now_iso()))
                 con.commit(); return self.send_json(result)
+            if path=='/api/addresses/update':
+                d=self.read_json(); device=self.buyer_owner(con)
+                if not device: return self.send_json({'error':NEED_LOGIN},401)
+                aid=int(d.get('id',0) or 0)
+                if not con.execute('SELECT 1 FROM addresses WHERE id=? AND device_id=? AND archived=0',(aid,device)).fetchone(): return self.send_json({'error':'Address not found'},404)
+                a,err=addr_clean(d)
+                if err: return self.send_json({'error':err},400)
+                if d.get('is_default'): con.execute('UPDATE addresses SET is_default=0 WHERE device_id=?',(device,))
+                con.execute('UPDATE addresses SET label=?,name=?,phone=?,line1=?,district=?,city=?,province=?,postal=?'+(',is_default=1' if d.get('is_default') else '')+' WHERE id=?',
+                    (a['label'],a['name'],a['phone'],a['line1'],a['district'],a['city'],a['province'],a['postal'],aid))
+                con.commit(); return self.send_json({'ok':True})
+            if path in ('/api/addresses/delete','/api/addresses/default'):
+                d=self.read_json(); device=self.buyer_owner(con)
+                if not device: return self.send_json({'error':NEED_LOGIN},401)
+                aid=int(d.get('id',0) or 0)
+                row=con.execute('SELECT * FROM addresses WHERE id=? AND device_id=? AND archived=0',(aid,device)).fetchone()
+                if not row: return self.send_json({'error':'Address not found'},404)
+                if path.endswith('default'):
+                    con.execute('UPDATE addresses SET is_default=0 WHERE device_id=?',(device,)); con.execute('UPDATE addresses SET is_default=1 WHERE id=?',(aid,))
+                else:
+                    # archived, not erased: past orders still show where they were shipped
+                    con.execute('UPDATE addresses SET archived=1,is_default=0 WHERE id=?',(aid,))
+                    if row['is_default']:
+                        nxt=con.execute('SELECT id FROM addresses WHERE device_id=? AND archived=0 ORDER BY id DESC LIMIT 1',(device,)).fetchone()
+                        if nxt: con.execute('UPDATE addresses SET is_default=1 WHERE id=?',(nxt['id'],))
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/me/profile':
+                d=self.read_json(); b=self.buyer_auth(con)
+                if not b: return self.send_json({'error':NEED_LOGIN},401)
+                nick=clean_text(d.get('nickname'),24)
+                if nick and (len(nick)<2 or re.search(r'admin|collectra|แอดมิน',nick,re.I)): return self.send_json({'error':'Pick a nickname of 2-24 characters that does not include "admin" or "Collectra".'},400)
+                con.execute('UPDATE buyers SET nickname=?,bio=?,fav_groups=? WHERE id=?',(nick,clean_text(d.get('bio'),300,True),clean_text(d.get('fav_groups'),120),b['id']))
+                con.commit(); return self.send_json({'ok':True})
+            if path in ('/api/me/avatar','/api/seller/logo'):
+                if int(self.headers.get('Content-Length','0') or 0)>6*1024*1024: return self.send_json({'error':'Image is too large (max 6 MB)'},413)
+                if path=='/api/me/avatar':
+                    b=self.buyer_auth(con)
+                    if not b: return self.send_json({'error':NEED_LOGIN},401)
+                else:
+                    auth=self.seller_auth(con)
+                    if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                fields,files=parse_multipart(self)
+                if 'image' not in files: return self.send_json({'error':'Choose an image'},400)
+                try: url=save_square_image(files['image'][1],'av' if path=='/api/me/avatar' else 'logo',256 if path=='/api/me/avatar' else 512)
+                except Exception: return self.send_json({'error':'That file is not a usable image. Try a JPG or PNG photo.'},400)
+                if path=='/api/me/avatar': con.execute('UPDATE buyers SET avatar_url=? WHERE id=?',(url,b['id']))
+                else: con.execute('UPDATE stores SET logo_url=? WHERE id=?',(url,auth[1]['id']))
+                con.commit(); return self.send_json({'ok':True,'url':url})
+            if path=='/api/seller/store':
+                d=self.read_json(); auth=self.seller_auth(con)
+                if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                sel,st=auth
+                desc=clean_text(d.get('description'),400,True)
+                pid_in=str(d.get('promptpay_id') or '').strip()
+                new_pid=st['promptpay_id']
+                if 'promptpay_id' in d and pid_in!=(st['promptpay_id'] or '') and not (pid_in and valid_promptpay(pid_in)==st['promptpay_id']):
+                    key='sp:'+sel['email']
+                    rec=LOGIN_FAILS.get(key,[0,0])
+                    if rec[1]>time.time(): return self.send_json({'error':'Too many wrong passwords. Please wait a few minutes.'},429)
+                    if not check_password(d.get('password') or '',sel['password_hash'],sel['password_salt']):
+                        rec[0]+=1
+                        if rec[0]>=MAX_FAILS: rec=[0,time.time()+LOCK_SECONDS]
+                        LOGIN_FAILS[key]=rec; return self.send_json({'error':'Enter your account password to change the PromptPay number'},403)
+                    LOGIN_FAILS.pop(key,None)
+                    if pid_in:
+                        new_pid=valid_promptpay(pid_in)
+                        if not new_pid: return self.send_json({'error':'PromptPay must be a 10-digit mobile number (06/08/09...) or a valid 13-digit ID number'},400)
+                    else: new_pid=''
+                    notify(sel['email'],'Your Collectra PromptPay number was changed / เปลี่ยนเลข PromptPay ของร้านคุณแล้ว',
+                        'The PromptPay number for your Collectra shop was just changed. If this was not you, change your password now and contact Collectra support.\n\nเลข PromptPay ของร้านคุณบน Collectra เพิ่งถูกเปลี่ยน หากไม่ใช่คุณ กรุณาเปลี่ยนรหัสผ่านทันทีและติดต่อทีมงาน')
+                con.execute('UPDATE stores SET description=?,promptpay_id=? WHERE id=?',(desc,new_pid,st['id']))
+                con.commit(); return self.send_json({'ok':True,'promptpay_masked':mask_pid(new_pid) if new_pid else ''})
+            if path in ('/api/buyer/change-password','/api/seller/change-password'):
+                d=self.read_json(); kind='buyer' if path.startswith('/api/buyer') else 'seller'
+                if kind=='buyer':
+                    acct=self.buyer_auth(con)
+                    if not acct: return self.send_json({'error':NEED_LOGIN},401)
+                else:
+                    a=self.seller_auth(con)
+                    if not a: return self.send_json({'error':'Please log in as a seller'},401)
+                    acct=a[0]
+                new=d.get('new_password') or ''
+                if len(new)<8: return self.send_json({'error':'New password must be at least 8 characters'},400)
+                key='cp:'+kind+str(acct['id']); rec=LOGIN_FAILS.get(key,[0,0])
+                if rec[1]>time.time(): return self.send_json({'error':'Too many wrong passwords. Please wait a few minutes.'},429)
+                if not check_password(d.get('old_password') or '',acct['password_hash'],acct['password_salt']):
+                    rec[0]+=1
+                    if rec[0]>=MAX_FAILS: rec=[0,time.time()+LOCK_SECONDS]
+                    LOGIN_FAILS[key]=rec; return self.send_json({'error':'Your current password is not correct'},403)
+                LOGIN_FAILS.pop(key,None)
+                ph,salt=hash_password(new)
+                con.execute(f"UPDATE {kind}s SET password_hash=?,password_salt=? WHERE id=?",(ph,salt,acct['id']))
+                kill_sessions(con,kind,acct['id'],sha(self.headers.get('Authorization','')[7:].strip()))
+                con.commit(); return self.send_json({'ok':True})
+            if path in ('/api/buyer/logout-all','/api/seller/logout-all'):
+                kind='buyer' if path.startswith('/api/buyer') else 'seller'
+                if kind=='buyer':
+                    acct=self.buyer_auth(con)
+                    if not acct: return self.send_json({'error':NEED_LOGIN},401)
+                else:
+                    a=self.seller_auth(con)
+                    if not a: return self.send_json({'error':'Please log in as a seller'},401)
+                    acct=a[0]
+                kill_sessions(con,kind,acct['id']); con.commit(); return self.send_json({'ok':True})
+            if path=='/api/chat/send':
+                d=self.read_json(); ch=str(d.get('channel',''))
+                if not con.execute('SELECT 1 FROM chat_channels WHERE slug=?',(ch,)).fetchone(): return self.send_json({'error':'Unknown channel'},404)
+                if self.buyer_verified_owner(con):
+                    b=self.buyer_auth(con); author,kind,name,avatar='buyer:%d'%b['id'],'buyer',public_name(b),b['avatar_url']
+                else:
+                    a=self.seller_auth(con)
+                    if not a: return self.send_json({'error':NEED_LOGIN},401)
+                    author,kind,name,avatar='seller:%d'%a[0]['id'],'seller',a[1]['name'],a[1]['logo_url']
+                text=clean_text(d.get('text'),CHAT_MAX,True)
+                if not text: return self.send_json({'error':'Write a message first'},400)
+                if chat_muted(con,author): return self.send_json({'error':'You are muted in the community for a while because of a report. Contact support if you think this is a mistake.'},403)
+                now=time.time()
+                if now-CHAT_LAST.get(author,(0,''))[0]<1.5: return self.send_json({'error':'Slow down a little'},429)
+                if not rate_ok(CHAT_LOG,author,20,60): return self.send_json({'error':'You are sending messages too fast. Wait a minute.'},429)
+                if CHAT_LAST.get(author,(0,''))[1]==text and now-CHAT_LAST[author][0]<30: return self.send_json({'error':'You just sent that message'},400)
+                CHAT_LAST[author]=(now,text)
+                con.execute('INSERT INTO chat_messages(channel,author,kind,name,avatar_url,text,created_at) VALUES(?,?,?,?,?,?,?)',(ch,author,kind,name,avatar or '',text,now_iso()))
+                mid=con.execute('SELECT last_insert_rowid() id').fetchone()['id']; con.commit()
+                return self.send_json({'ok':True,'id':mid})
+            if path=='/api/chat/flag':
+                d=self.read_json()
+                if self.buyer_verified_owner(con): who='buyer:%d'%self.buyer_auth(con)['id']
+                else:
+                    a=self.seller_auth(con)
+                    if not a: return self.send_json({'error':NEED_LOGIN},401)
+                    who='seller:%d'%a[0]['id']
+                if not rate_ok(CHAT_FLAG_LOG,who,10): return self.send_json({'error':'Too many reports in the last hour'},429)
+                mid=int(d.get('message_id',0) or 0)
+                m=con.execute('SELECT * FROM chat_messages WHERE id=? AND deleted=0',(mid,)).fetchone()
+                if not m: return self.send_json({'error':'Message not found'},404)
+                if m['author']==who: return self.send_json({'error':'You cannot report your own message'},400)
+                con.execute('INSERT OR IGNORE INTO chat_flags(message_id,reporter,reason,created_at) VALUES(?,?,?,?)',(mid,who,clean_text(d.get('reason'),200),now_iso()))
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/admin/chat-decision':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); fl=con.execute('SELECT * FROM chat_flags WHERE id=?',(int(d.get('id',0) or 0),)).fetchone()
+                if not fl: return self.send_json({'error':'Report not found'},404)
+                act=d.get('action'); label={'delete':'Message deleted','mute':'Message deleted, user muted 24 h','dismiss':'Report dismissed'}.get(act)
+                if not label: return self.send_json({'error':'Unknown action'},400)
+                m=con.execute('SELECT * FROM chat_messages WHERE id=?',(fl['message_id'],)).fetchone()
+                if act in ('delete','mute') and m: con.execute('UPDATE chat_messages SET deleted=1 WHERE id=?',(m['id'],))
+                if act=='mute' and m: con.execute('INSERT OR REPLACE INTO chat_mutes(author,until,created_at) VALUES(?,?,?)',(m['author'],int(time.time())+86400,now_iso()))
+                con.execute("UPDATE chat_flags SET status='done',outcome=? WHERE message_id=? AND status='open'",(label,fl['message_id']))
+                con.commit(); return self.send_json({'ok':True,'outcome':label})
             if path=='/api/track':
                 d=self.read_json(); src=str(d.get('src',''))
                 if not SRC_RE.match(src) or not rate_ok(TRACK_LOG,self.client_ip(),120): return self.send_json({'ok':True})

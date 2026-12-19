@@ -1,0 +1,180 @@
+/* Collectra phase 2: address manager, profiles, account security, seller shop settings, PromptPay payment page, community chat.
+   Loaded before app.js; uses esc, L, api, toast, shell, state, setPage from app.js at call time. */
+
+const ME_HDR=()=>state.buyerSession?{Authorization:'Bearer '+state.buyerSession}:(state.sellerSession?{Authorization:'Bearer '+state.sellerSession}:{});
+const JSON_HDR={'Content-Type':'application/json'};
+const post=(url,body,hdr)=>api(url,{method:'POST',headers:{...JSON_HDR,...(hdr||{})},body:JSON.stringify(body||{}),quiet:true});
+function msgBox(id,txt,ok){const el=document.getElementById(id);if(el)el.innerHTML=txt?`<div class="notice ${ok?'good':'bad'}" style="margin-top:10px">${esc(txt)}</div>`:''}
+function avatarHtml(url,name,size){const s=size||40;return url?`<img class="cm-av" style="width:${s}px;height:${s}px" src="${esc(url)}" alt="">`:`<span class="cm-av cm-av-i" style="width:${s}px;height:${s}px;font-size:${Math.round(s*.45)}px">${esc((name||'?').trim().charAt(0).toUpperCase())}</span>`}
+
+/* ================= addresses ================= */
+const ADDR_FIELDS=[['label','Label (Home, Work)','ชื่อที่อยู่ (บ้าน ที่ทำงาน)'],['name','Recipient name','ชื่อผู้รับ'],['phone','Phone','เบอร์โทร'],['line1','Address line','ที่อยู่'],['district','District (optional)','เขต/อำเภอ (ไม่บังคับ)'],['city','City','เมือง/เขต'],['province','Province','จังหวัด'],['postal','Postal code (5 digits)','รหัสไปรษณีย์ (5 หลัก)']];
+function addrForm(a,onsubmit,btn){
+  a=a||{};
+  return `<form class="form-grid" onsubmit="${onsubmit}">${ADDR_FIELDS.map(([k,en,th])=>`<div class="field"><label>${L(en,th)}</label><input name="${k}" value="${esc(a[k]||'')}" ${k==='district'?'':'required'} ${k==='phone'?'type="tel" inputmode="tel"':''} ${k==='postal'?'inputmode="numeric" maxlength="5" pattern="\\d{5}"':''}></div>`).join('')}<label class="cm-check"><input type="checkbox" name="is_default" ${a.is_default?'checked':''}> ${L('Make this my main address','ตั้งเป็นที่อยู่หลัก')}</label><button class="btn btn-blue">${btn}</button></form>`;
+}
+function addressesReady(){
+  const list=state._addresses||[],ed=state._editAddr?list.find(a=>a.id===state._editAddr):null;
+  return shell(`<button class="ghost" onclick="setPage('profile')">← ${L('Profile','โปรไฟล์')}</button><div class="section-head"><div><h1 class="screen-title">${L('Saved addresses','ที่อยู่จัดส่ง')}</h1><p>${L('Edit, delete or choose your main address. Past orders keep the address they were shipped to.','แก้ไข ลบ หรือเลือกที่อยู่หลัก ออเดอร์เก่ายังเก็บที่อยู่ที่ใช้จัดส่งไว้เหมือนเดิม')}</p></div></div>
+  <div class="grid-2"><section class="panel"><h2>${L('Your addresses','ที่อยู่ของคุณ')}</h2>${list.map(a=>`<div class="address-row" style="align-items:flex-start"><div class="grow"><strong>${esc(a.label)}</strong>${a.is_default?` <span class="tr-chip ok">${L('Main','หลัก')}</span>`:''}<div>${esc(a.name)} · ${esc(a.phone)}</div><div class="sub">${esc(a.line1)}${a.district?', '+esc(a.district):''}, ${esc(a.city)}, ${esc(a.province)} ${esc(a.postal)}</div>
+    <div class="toolbar" style="margin-top:8px"><button class="btn btn-outline" onclick="editAddr(${a.id})">${L('Edit','แก้ไข')}</button>${a.is_default?'':`<button class="btn btn-outline" onclick="defaultAddr(${a.id})">${L('Set as main','ตั้งเป็นหลัก')}</button>`}<button class="btn btn-outline" onclick="deleteAddr(${a.id})">${L('Delete','ลบ')}</button></div></div></div>`).join('')||`<div class="empty">${L('No saved address yet.','ยังไม่มีที่อยู่')}</div>`}</section>
+  <section class="panel yellow"><h2>${ed?L('Edit address','แก้ไขที่อยู่'):L('Add address','เพิ่มที่อยู่')}</h2>${ed?addrForm(ed,'saveAddr(event,'+ed.id+')',L('Save changes','บันทึก'))+`<button class="ghost" style="margin-top:8px" onclick="editAddr(0)">${L('Cancel edit','ยกเลิกการแก้ไข')}</button>`:addrForm(null,'saveAddr(event,0)',L('Save address','บันทึกที่อยู่'))}</section></div>`);
+}
+function editAddr(id){state._editAddr=id;render();window.scrollTo(0,0)}
+async function saveAddr(e,id){
+  e.preventDefault();const f=e.target,d=Object.fromEntries(new FormData(f));d.is_default=f.is_default.checked;
+  try{if(id){d.id=id;await post('/api/addresses/update',d)}else await post('/api/addresses',d);state._editAddr=0;toast(L('Address saved','บันทึกที่อยู่แล้ว'));addresses()}catch(err){toast(err.message)}
+}
+async function deleteAddr(id){if(!confirm(L('Delete this address?','ลบที่อยู่นี้ใช่ไหม?')))return;try{await post('/api/addresses/delete',{id});toast(L('Address deleted','ลบที่อยู่แล้ว'));addresses()}catch(err){toast(err.message)}}
+async function defaultAddr(id){try{await post('/api/addresses/default',{id});addresses()}catch(err){toast(err.message)}}
+
+/* ================= profiles ================= */
+async function loadMe(){try{state._me=await api('/api/me/profile');if(['my-profile','security'].includes(state.page))render()}catch(e){state._me={failed:true}}}
+function myProfilePage(){
+  if(needBuyer('my-profile'))return '';
+  const m=state._me;if(!m){loadMe();return shell(`<p class="sub">${L('Loading…','กำลังโหลด…')}</p>`)}
+  if(m.failed)return shell(`<div class="notice bad">${L('Could not load your profile.','โหลดโปรไฟล์ไม่สำเร็จ')}</div>`);
+  return shell(`<button class="ghost" onclick="setPage('profile')">← ${L('Profile','โปรไฟล์')}</button><div class="section-head"><div><h1 class="screen-title">${L('My profile','โปรไฟล์ของฉัน')}</h1><p>${L('This is what other collectors see in the community and on your public page. Your email, phone and real name stay private.','นี่คือสิ่งที่นักสะสมคนอื่นเห็นในคอมมูนิตี้และหน้าสาธารณะ อีเมล เบอร์โทร และชื่อจริงจะไม่แสดง')}</p></div></div>
+  <div class="grid-2"><section class="panel"><div class="cm-prof-head">${avatarHtml(m.avatar_url,m.public_name,84)}<div><h2 style="margin:0">${esc(m.public_name)}</h2><div class="sub">${L('Member since','เป็นสมาชิกตั้งแต่')} ${esc(m.joined)}</div></div></div>
+    <label class="btn btn-outline" style="margin-top:14px;display:inline-flex">${L('Change photo','เปลี่ยนรูปโปรไฟล์')}<input hidden type="file" accept="image/*" onchange="uploadAvatar(this.files[0],'/api/me/avatar')"></label>
+    <div class="toolbar" style="margin-top:12px"><button class="btn btn-outline" onclick="setPage('user/${m.id}')">${L('View public page','ดูหน้าสาธารณะ')}</button><button class="btn btn-outline" onclick="setPage('security')">${L('Password & security','รหัสผ่านและความปลอดภัย')}</button></div></section>
+  <section class="panel yellow"><form class="form-grid" onsubmit="saveProfile(event)"><div class="field"><label>${L('Display name (nickname)','ชื่อที่แสดง (ชื่อเล่น)')}</label><input name="nickname" maxlength="24" value="${esc(m.nickname)}" placeholder="${esc(m.public_name)}"></div><div class="field"><label>${L('About me','เกี่ยวกับฉัน')}</label><textarea name="bio" maxlength="300" placeholder="${L('What do you collect?','คุณสะสมอะไร')}">${esc(m.bio)}</textarea></div><div class="field"><label>${L('Favourite groups / artists','วงหรือศิลปินที่ชอบ')}</label><input name="fav_groups" maxlength="120" value="${esc(m.fav_groups)}" placeholder="NOVA7, LUMEN"></div><button class="btn btn-blue">${L('Save profile','บันทึกโปรไฟล์')}</button><div id="profMsg"></div></form></section></div>`);
+}
+async function saveProfile(e){e.preventDefault();const f=e.target;try{await post('/api/me/profile',{nickname:f.nickname.value,bio:f.bio.value,fav_groups:f.fav_groups.value});state._me=null;toast(L('Profile saved','บันทึกโปรไฟล์แล้ว'));render()}catch(err){msgBox('profMsg',err.message)}}
+async function uploadAvatar(file,url){
+  if(!file)return;const fd=new FormData();fd.append('image',file);
+  try{const r=await api(url,{method:'POST',body:fd,headers:url==='/api/seller/logo'?{Authorization:'Bearer '+state.sellerSession}:undefined,quiet:true});toast(L('Photo updated','อัปเดตรูปแล้ว'));state._me=null;state._shopCfg=null;state._sellerMe=null;render()}catch(err){toast(err.message)}
+}
+async function loadUser(id){try{state._user=await api('/api/profile?id='+encodeURIComponent(id),{quiet:true});state._userId=id}catch(e){state._user={failed:true};state._userId=id}render()}
+function userProfilePage(id){
+  if(!state._user||state._userId!==id){loadUser(id);return shell(`<p class="sub">${L('Loading…','กำลังโหลด…')}</p>`)}
+  const u=state._user;if(u.failed)return shell(`<button class="ghost" onclick="setPage('community')">← ${L('Community','คอมมูนิตี้')}</button><div class="empty">${L('This profile is not available.','ไม่พบโปรไฟล์นี้')}</div>`);
+  return shell(`<button class="ghost" onclick="history.length>1?history.back():setPage('community')">← ${L('Back','ย้อนกลับ')}</button><section class="panel" style="margin-top:12px"><div class="cm-prof-head">${avatarHtml(u.avatar_url,u.name,96)}<div><h1 style="margin:0">${esc(u.name)}</h1><div class="sub">${L('Member since','เป็นสมาชิกตั้งแต่')} ${esc(u.joined)} · ${u.reviews} ${L('shop reviews written','รีวิวร้านที่เขียน')}</div></div></div>${u.bio?`<p style="white-space:pre-wrap;margin-top:14px">${esc(u.bio)}</p>`:`<p class="sub" style="margin-top:14px">${L('No bio yet.','ยังไม่มีคำอธิบาย')}</p>`}${u.fav_groups?`<h3>${L('Favourite groups','วงที่ชอบ')}</h3><div class="chips" style="flex-wrap:wrap">${u.fav_groups.split(',').map(x=>x.trim()).filter(Boolean).map(x=>`<span class="tr-chip">${esc(x)}</span>`).join(' ')}</div>`:''}</section>`);
+}
+
+/* ================= account security ================= */
+function securityPage(){
+  const buyer=!!state.buyerSession;if(!buyer&&!state.sellerSession){return needBuyer('security')?'':''}
+  const who=buyer?'buyer':'seller';
+  return shell(`<button class="ghost" onclick="setPage('${buyer?'profile':'seller-dashboard'}')">← ${L('Back','ย้อนกลับ')}</button><div class="section-head"><div><h1 class="screen-title">${L('Password & security','รหัสผ่านและความปลอดภัย')}</h1></div></div>
+  <div class="grid-2"><section class="panel"><h2>${L('Change password','เปลี่ยนรหัสผ่าน')}</h2><form class="form-grid" onsubmit="changePw(event,'${who}')"><div class="field"><label>${L('Current password','รหัสผ่านปัจจุบัน')}</label><input name="old" type="password" autocomplete="current-password" required></div><div class="field"><label>${L('New password (8+ characters)','รหัสผ่านใหม่ (อย่างน้อย 8 ตัว)')}</label><input name="new1" type="password" minlength="8" autocomplete="new-password" required></div><div class="field"><label>${L('Confirm new password','ยืนยันรหัสผ่านใหม่')}</label><input name="new2" type="password" minlength="8" autocomplete="new-password" required></div><button class="btn btn-blue">${L('Change password','เปลี่ยนรหัสผ่าน')}</button><div id="pwMsg"></div></form><p class="sub" style="margin-top:10px">${L('Other devices are logged out when you change it.','อุปกรณ์อื่นจะถูกออกจากระบบเมื่อเปลี่ยนรหัสผ่าน')}</p></section>
+  <section class="panel yellow"><h2>${L('Log out everywhere','ออกจากระบบทุกอุปกรณ์')}</h2><p>${L('Use this if you lost a phone or signed in on a shared computer.','ใช้เมื่อทำมือถือหาย หรือเข้าสู่ระบบบนเครื่องสาธารณะ')}</p><button class="btn btn-outline" onclick="logoutAll('${who}')">${L('Log out of all devices','ออกจากระบบทุกอุปกรณ์')}</button></section></div>`);
+}
+async function changePw(e,who){
+  e.preventDefault();const f=e.target;if(f.new1.value!==f.new2.value)return msgBox('pwMsg',L('New passwords do not match','รหัสผ่านใหม่ไม่ตรงกัน'));
+  try{await post('/api/'+who+'/change-password',{old_password:f.old.value,new_password:f.new1.value},ME_HDR());f.reset();msgBox('pwMsg',L('Password changed. Other devices were logged out.','เปลี่ยนรหัสผ่านแล้ว อุปกรณ์อื่นถูกออกจากระบบ'),true)}catch(err){msgBox('pwMsg',err.message)}
+}
+async function logoutAll(who){
+  if(!confirm(L('Log out of every device, including this one?','ออกจากระบบทุกอุปกรณ์ รวมถึงเครื่องนี้ใช่ไหม?')))return;
+  try{await post('/api/'+who+'/logout-all',{},ME_HDR());if(who==='buyer'){state.buyerSession='';state._buyer=null;state._me=null;localStorage.removeItem('collectra_buyer_session');setPage('home')}else{sellerSessionExpired(L('Logged out everywhere','ออกจากระบบทุกอุปกรณ์แล้ว'))}}catch(err){toast(err.message)}
+}
+
+/* ================= seller shop settings ================= */
+async function loadShopCfg(){try{state._shopCfg=await api('/api/seller/store',{headers:{Authorization:'Bearer '+state.sellerSession},quiet:true});if(state.page==='seller-settings')render()}catch(e){state._shopCfg={failed:true}}}
+function sellerSettingsPage(){
+  if(!state.sellerSession){setPage('seller-login');return ''}
+  const c=state._shopCfg;if(!c){loadShopCfg();return shell(`<p class="sub">${L('Loading…','กำลังโหลด…')}</p>`)}
+  if(c.failed)return shell(`<div class="notice bad">${L('Could not load shop settings. Log in again.','โหลดการตั้งค่าร้านไม่สำเร็จ ลองเข้าสู่ระบบใหม่')}</div>`);
+  return shell(`<button class="ghost" onclick="setPage('seller-dashboard')">← ${L('Seller dashboard','แดชบอร์ดผู้ขาย')}</button><div class="section-head"><div><h1 class="screen-title">${L('Shop settings','ตั้งค่าร้าน')}</h1><p>${L('This is what buyers see on your shop page.','ข้อมูลที่ผู้ซื้อเห็นที่หน้าร้านของคุณ')}</p></div></div>
+  <div class="grid-2"><section class="panel"><div class="cm-prof-head">${avatarHtml(c.logo_url,c.name,84)}<div><h2 style="margin:0">${esc(c.name)}</h2></div></div><label class="btn btn-outline" style="margin-top:14px;display:inline-flex">${L('Change shop logo','เปลี่ยนโลโก้ร้าน')}<input hidden type="file" accept="image/*" onchange="uploadAvatar(this.files[0],'/api/seller/logo')"></label><div class="toolbar" style="margin-top:12px"><button class="btn btn-outline" onclick="viewStore(${c.id})">${L('See shop page','ดูหน้าร้าน')}</button><button class="btn btn-outline" onclick="setPage('security')">${L('Password & security','รหัสผ่านและความปลอดภัย')}</button></div></section>
+  <section class="panel yellow"><form class="form-grid" onsubmit="saveShopCfg(event)"><div class="field"><label>${L('Shop description','คำอธิบายร้าน')}</label><textarea name="description" maxlength="400">${esc(c.description)}</textarea></div>
+    <div class="field"><label>PromptPay ${L('(mobile number or ID number)','(เบอร์มือถือหรือเลขบัตร)')}</label><input name="promptpay_id" inputmode="numeric" placeholder="${c.promptpay_set?esc(c.promptpay_masked):'08x-xxx-xxxx'}" autocomplete="off"><span class="sub">${c.promptpay_set?L('Saved. Leave blank to keep it, or type a new one.','บันทึกไว้แล้ว เว้นว่างเพื่อใช้ของเดิม หรือพิมพ์เลขใหม่'):L('Buyers scan a QR code with the exact amount and pay you directly.','ผู้ซื้อสแกน QR ที่ใส่ยอดเงินให้แล้ว แล้วโอนให้คุณโดยตรง')}</span></div>
+    <div class="field"><label>${L('Account password (only needed to change PromptPay)','รหัสผ่านบัญชี (ใช้เมื่อเปลี่ยน PromptPay เท่านั้น)')}</label><input name="password" type="password" autocomplete="current-password"></div>
+    <button class="btn btn-blue">${L('Save settings','บันทึกการตั้งค่า')}</button><div id="shopMsg"></div></form></section></div>`);
+}
+async function saveShopCfg(e){
+  e.preventDefault();const f=e.target,body={description:f.description.value};
+  if(f.promptpay_id.value.trim()){body.promptpay_id=f.promptpay_id.value;body.password=f.password.value}
+  try{await post('/api/seller/store',body,{Authorization:'Bearer '+state.sellerSession});state._shopCfg=null;state._sellerMe=null;toast(L('Saved','บันทึกแล้ว'));render()}catch(err){msgBox('shopMsg',err.message)}
+}
+
+/* ================= PromptPay payment page ================= */
+async function loadPay(id){try{state._pay=await api('/api/order-pay?order_id='+encodeURIComponent(id),{quiet:true});state._payId=id}catch(e){state._pay={failed:true,error:e.message};state._payId=id}render()}
+function payPage(id){
+  if(needBuyer('pay/'+id))return '';
+  if(!state._pay||state._payId!==id){loadPay(id);return shell(`<p class="sub">${L('Loading…','กำลังโหลด…')}</p>`)}
+  const p=state._pay;if(p.failed)return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="notice bad" style="margin-top:12px">${esc(p.error||'')}</div>`);
+  return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="section-head"><div><h1 class="screen-title">${L('Pay for order','ชำระเงินออเดอร์')} #${p.order_id}</h1><p>${L('Scan with any Thai banking app. The amount is filled in for you.','สแกนด้วยแอปธนาคารใดก็ได้ ยอดเงินใส่ให้แล้ว')}</p></div></div>
+  ${p.groups.map(g=>`<section class="panel" style="margin-bottom:14px;text-align:center"><h2 style="margin-top:0">${esc(g.store_name)}</h2>${g.qr?`<img class="cm-qr" src="${g.qr}" alt="PromptPay QR ${esc(g.store_name)}"><div style="font-size:28px;font-weight:800;margin:8px 0">฿${Number(g.amount).toLocaleString(undefined,{minimumFractionDigits:2})}</div><div class="sub">${L('Pay to PromptPay','โอนไปที่ PromptPay')} ${esc(g.payee)}. ${L('Check the account name shown in your banking app before you confirm.','ตรวจชื่อบัญชีที่แอปธนาคารแสดงก่อนกดยืนยัน')}</div>`:`<div class="notice warn" style="text-align:left">${g.configured?L('QR is not available right now.','ยังสร้าง QR ไม่ได้ในขณะนี้'):L('This seller has not set up PromptPay yet. Ask the seller in the community chat or contact support before you pay.','ผู้ขายยังไม่ได้ตั้งค่า PromptPay กรุณาติดต่อผู้ขายหรือฝ่ายช่วยเหลือก่อนโอนเงิน')}</div><div style="font-size:22px;font-weight:800;margin-top:8px">฿${Number(g.amount).toLocaleString(undefined,{minimumFractionDigits:2})}</div>`}</section>`).join('')}
+  ${p.groups.length>1?`<div class="notice warn">${L('This order has items from several shops. Pay each shop separately with its own QR, then upload your slips.','ออเดอร์นี้มีสินค้าจากหลายร้าน ให้โอนแยกร้านตาม QR ของแต่ละร้าน แล้วอัปโหลดสลิป')}</div>`:''}
+  <div class="notice">${L('Collectra does not hold your money. You pay the seller directly, then upload your slip so we can match it. Never pay outside the amounts shown here.','Collectra ไม่ได้ถือเงินของคุณ คุณโอนให้ผู้ขายโดยตรง แล้วอัปโหลดสลิปเพื่อให้ระบบจับคู่ อย่าโอนนอกเหนือยอดที่แสดงไว้')}</div>
+  <div class="toolbar" style="margin-top:12px"><label class="btn btn-blue">${L('Upload payment slip','อัปโหลดสลิป')}<input hidden type="file" accept="image/*" onchange="paySlip(${p.order_id},this.files[0])"></label><button class="btn btn-outline" onclick="setPage('orders')">${L('I will upload later','อัปโหลดทีหลัง')}</button></div>`);
+}
+async function paySlip(id,file){if(!file)return;await uploadOrderFile(id,'slip',file);setPage('orders')}
+
+/* ================= community chat ================= */
+const CHAT={channel:'general',channels:null,last:0,timer:null,busy:false,meId:null,gen:0};
+function chatStop(){CHAT.gen++;CHAT.busy=false;if(CHAT.timer){clearInterval(CHAT.timer);CHAT.timer=null}}
+function communityPage(){
+  const logged=state.buyerSession||state.sellerSession;
+  return shell(`<div class="section-head"><div><h1 class="screen-title">${L('Community','คอมมูนิตี้')}</h1><p>${L('Chat with other collectors. Reading is open to everyone; log in to join in.','คุยกับนักสะสมคนอื่น ทุกคนอ่านได้ ล็อกอินเพื่อร่วมคุย')}</p></div></div>
+  <div class="notice warn cm-note"><strong>${L('Stay safe:','เพื่อความปลอดภัย:')}</strong> ${L('Collectra staff never ask for your password or a transfer in chat. Pay only through the order page. Use ⚑ to report anything suspicious.','ทีมงาน Collectra ไม่เคยขอรหัสผ่านหรือให้โอนเงินในแชท ชำระเงินผ่านหน้าออเดอร์เท่านั้น เจอสิ่งน่าสงสัยกด ⚑ เพื่อรายงาน')}</div>
+  <section class="panel cm-chat"><div class="cm-channels" id="cmChannels"></div><div class="cm-msgs" id="cmMsgs" aria-live="polite"><p class="sub" style="padding:12px">${L('Loading…','กำลังโหลด…')}</p></div>
+  ${logged?`<form class="cm-form" onsubmit="chatSend(event)"><textarea id="cmText" rows="1" maxlength="500" placeholder="${L('Write a message (Enter to send)','พิมพ์ข้อความ (กด Enter เพื่อส่ง)')}" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();this.form.requestSubmit()}"></textarea><button class="btn btn-blue" id="cmSend">${L('Send','ส่ง')}</button></form><div id="cmErr"></div>`:`<div class="cm-login"><button class="btn btn-blue" onclick="state._afterLogin='community';setPage('buyer-login')">${L('Log in to chat','ล็อกอินเพื่อคุย')}</button></div>`}</section>`);
+}
+async function chatInit(){
+  chatStop();
+  if(state.buyerSession&&CHAT.meId===null){try{const m=await api('/api/me/profile',{quiet:true});CHAT.meId='buyer:'+m.id}catch{CHAT.meId=''}}
+  if(!CHAT.channels){try{CHAT.channels=await api('/api/chat/channels')}catch{CHAT.channels=[]}}
+  const el=document.getElementById('cmChannels');if(!el||state.page!=='community')return;
+  el.innerHTML=CHAT.channels.map(c=>`<button class="${c.slug===CHAT.channel?'on':''}" onclick="chatPick('${c.slug}')"># ${esc(state.lang==='th'?c.name_th:c.name_en)}</button>`).join('');
+  CHAT.last=0;const box=document.getElementById('cmMsgs');if(box)box.innerHTML='';
+  await chatPoll(true);
+  if(state.page==='community')CHAT.timer=setInterval(()=>{if(!document.hidden)chatPoll(false)},3000);
+}
+function chatPick(slug){CHAT.channel=slug;chatInit()}
+function chatMsgHtml(m){
+  const mine=CHAT.meId&&m.author===CHAT.meId,t=new Date(m.created_at);
+  const nameHtml=m.link_id?`<a href="#" class="cm-name" onclick="${m.kind==='seller'?`viewStore(${m.link_id})`:`setPage('user/${m.link_id}')`};return false">${esc(m.name)}</a>`:`<span class="cm-name">${esc(m.name)}</span>`;
+  return `<div class="cm-msg" data-id="${m.id}">${avatarHtml(m.avatar_url,m.name,36)}<div class="cm-body"><div class="cm-meta">${nameHtml}${m.kind==='seller'?` <span class="tr-chip warn">${L('Seller','ผู้ขาย')}</span>`:''}<span class="cm-time">${t.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span>${(!mine&&(state.buyerSession||state.sellerSession))?`<button class="cm-flag" title="${L('Report','รายงาน')}" aria-label="${L('Report message','รายงานข้อความ')}" onclick="chatFlag(${m.id})">⚑</button>`:''}</div><div class="cm-text">${esc(m.text)}</div></div></div>`;
+}
+async function chatPoll(first){
+  if(CHAT.busy||state.page!=='community')return;CHAT.busy=true;const ch=CHAT.channel,gen=CHAT.gen;
+  try{
+    const r=await fetch('/api/chat/messages?channel='+encodeURIComponent(ch)+(CHAT.last?'&after='+CHAT.last:''),{cache:'no-store'});const d=await r.json();
+    const box=document.getElementById('cmMsgs');if(!box||ch!==CHAT.channel||gen!==CHAT.gen)return;
+    const fresh=(d.messages||[]).filter(m=>m.id>CHAT.last);
+    if(fresh.length){
+      if(!box.querySelector('.cm-msg'))box.innerHTML='';
+      const near=box.scrollHeight-box.scrollTop-box.clientHeight<80;
+      box.insertAdjacentHTML('beforeend',fresh.map(chatMsgHtml).join(''));CHAT.last=fresh[fresh.length-1].id;
+      if(first||near)box.scrollTop=box.scrollHeight;
+    }else if(first&&!box.querySelector('.cm-msg'))box.innerHTML=`<p class="sub" style="padding:12px">${L('No messages yet. Say hello!','ยังไม่มีข้อความ ทักทายได้เลย!')}</p>`;
+  }catch(e){}finally{if(gen===CHAT.gen)CHAT.busy=false}
+}
+async function chatSend(e){
+  e.preventDefault();const ta=document.getElementById('cmText'),btn=document.getElementById('cmSend'),text=ta.value.trim();if(!text)return;
+  btn.disabled=true;msgBox('cmErr','');
+  try{await post('/api/chat/send',{channel:CHAT.channel,text},ME_HDR());ta.value='';await chatPoll(false);const box=document.getElementById('cmMsgs');if(box)box.scrollTop=box.scrollHeight}
+  catch(err){msgBox('cmErr',err.message)}finally{btn.disabled=false;ta.focus()}
+}
+async function chatFlag(id){
+  if(!confirm(L('Report this message to the Collectra team?','รายงานข้อความนี้ให้ทีม Collectra ใช่ไหม?')))return;
+  try{await post('/api/chat/flag',{message_id:id,reason:''},ME_HDR());toast(L('Reported. Thank you.','รายงานแล้ว ขอบคุณ'))}catch(err){toast(err.message)}
+}
+
+/* ================= admin: reported chat messages ================= */
+function adminChatHtml(d){
+  const fl=d.chat_flags||[];
+  return `<section><h2>Reported chat messages (${fl.length})</h2>${fl.map(f=>`<div class="admin-row" style="display:block"><div><strong>${esc(f.name)}</strong> <span class="sub">#${esc(f.channel)} · ${new Date(f.created_at).toLocaleString()} · ${f.n} report(s)</span></div><div style="margin:6px 0;white-space:pre-wrap">${esc(f.text)}</div><div class="toolbar"><button class="btn btn-outline" onclick="decideChat(${f.id},'delete')">Delete message</button><button class="btn btn-outline" onclick="decideChat(${f.id},'mute')">Delete + mute 24 h</button><button class="btn btn-outline" onclick="decideChat(${f.id},'dismiss')">Dismiss</button></div></div>`).join('')||'<div class="sub">No reported messages.</div>'}</section>`;
+}
+async function decideChat(id,action){
+  if(action!=='dismiss'&&!confirm(action==='mute'?'Delete this message and mute the author for 24 hours?':'Delete this message?'))return;
+  try{const r=await api('/api/admin/chat-decision',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:JSON.stringify({id,action})});toast(r.outcome);loadAdmin()}catch(e){toast(e.message)}
+}
+
+/* ================= called after every render ================= */
+function communityAfterRender(){
+  if(state.page==='community'){chatInit()}else chatStop();
+  // show/hide password on every password field
+  document.querySelectorAll('input[type=password]').forEach(inp=>{
+    if(inp.dataset.pw)return;inp.dataset.pw='1';
+    const f=inp.closest('.field')||inp.parentElement,lab=document.createElement('label');lab.className='cm-showpw';
+    lab.innerHTML=`<input type="checkbox"> ${L('Show password','แสดงรหัสผ่าน')}`;
+    lab.querySelector('input').addEventListener('change',e=>{inp.type=e.target.checked?'text':'password'});
+    f.appendChild(lab);
+  });
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state.page==='community')chatPoll(false)});
+
+function sellerSettingsTile(){return `<section class="panel" style="margin-top:16px"><h2 style="margin-top:0">${L('Shop settings','ตั้งค่าร้าน')}</h2><p>${L('Shop description, logo and your PromptPay number for payments.','คำอธิบายร้าน โลโก้ และเลข PromptPay สำหรับรับเงิน')}</p><div class="toolbar"><button class="btn btn-blue" onclick="setPage('seller-settings')">${L('Open shop settings','เปิดตั้งค่าร้าน')}</button><button class="btn btn-outline" onclick="setPage('security')">${L('Password & security','รหัสผ่านและความปลอดภัย')}</button></div></section>`}

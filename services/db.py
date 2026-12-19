@@ -255,6 +255,39 @@ def init_db():
         what TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS chat_channels (
+        slug TEXT PRIMARY KEY,
+        name_en TEXT NOT NULL,
+        name_th TEXT NOT NULL,
+        sort INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS chat_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel TEXT NOT NULL,
+        author TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        avatar_url TEXT DEFAULT '',
+        text TEXT NOT NULL,
+        deleted INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_channel ON chat_messages(channel, id);
+    CREATE TABLE IF NOT EXISTS chat_flags (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER NOT NULL,
+        reporter TEXT NOT NULL,
+        reason TEXT DEFAULT '',
+        status TEXT DEFAULT 'open',
+        outcome TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        UNIQUE(message_id, reporter)
+    );
+    CREATE TABLE IF NOT EXISTS chat_mutes (
+        author TEXT PRIMARY KEY,
+        until INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS reference_cards (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         category TEXT NOT NULL,
@@ -300,6 +333,13 @@ def init_db():
         _ensure_column(cur, 'sellers', col, definition)
 
     _ensure_column(cur, 'stores', 'suspended', 'INTEGER DEFAULT 0')
+    _ensure_column(cur, 'stores', 'promptpay_id', "TEXT DEFAULT ''")
+    _ensure_column(cur, 'addresses', 'archived', 'INTEGER DEFAULT 0')
+    for col in ('nickname', 'bio', 'avatar_url', 'fav_groups'):
+        _ensure_column(cur, 'buyers', col, "TEXT DEFAULT ''")
+    for i, (slug, en, th) in enumerate([('general', 'General', 'ทั่วไป'), ('kpop', 'K-pop', 'K-pop'), ('tpop', 'T-pop', 'T-pop'),
+                                         ('trade', 'Buy / sell / swap', 'ซื้อ ขาย แลกเปลี่ยน'), ('help', 'Help', 'ช่วยเหลือ')]):
+        cur.execute('INSERT OR IGNORE INTO chat_channels(slug,name_en,name_th,sort) VALUES(?,?,?,?)', (slug, en, th, i))
     _ensure_column(cur, 'products', 'removed', 'INTEGER DEFAULT 0')
 
     for table in ('buyers', 'sellers'):

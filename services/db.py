@@ -283,6 +283,26 @@ def init_db():
         created_at TEXT NOT NULL,
         UNIQUE(message_id, reporter)
     );
+    CREATE TABLE IF NOT EXISTS order_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id INTEGER NOT NULL,
+        store_id INTEGER NOT NULL,
+        amount REAL NOT NULL,
+        status TEXT DEFAULT 'unpaid',
+        trans_ref TEXT DEFAULT '',
+        method TEXT DEFAULT '',
+        slip_url TEXT DEFAULT '',
+        note TEXT DEFAULT '',
+        paid_at TEXT DEFAULT '',
+        UNIQUE(order_id, store_id)
+    );
+    CREATE TABLE IF NOT EXISTS slip_refs (
+        trans_ref TEXT PRIMARY KEY,
+        order_id INTEGER NOT NULL,
+        store_id INTEGER NOT NULL,
+        amount REAL NOT NULL,
+        created_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS chat_mutes (
         author TEXT PRIMARY KEY,
         until INTEGER NOT NULL,
@@ -318,6 +338,7 @@ def init_db():
         ('slip_ai_confidence', "INTEGER DEFAULT 0"),
         ('slip_ai_summary', "TEXT DEFAULT ''"),
         ('slip_ai_json', "TEXT DEFAULT '{}'"),
+        ('pay_check', "TEXT DEFAULT ''"),
     ]:
         _ensure_column(cur, 'orders', col, definition)
     for col, definition in [

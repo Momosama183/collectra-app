@@ -95,12 +95,23 @@ function payPage(id){
   if(!state._pay||state._payId!==id){loadPay(id);return shell(`<p class="sub">${L('Loading…','กำลังโหลด…')}</p>`)}
   const p=state._pay;if(p.failed)return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="notice bad" style="margin-top:12px">${esc(p.error||'')}</div>`);
   return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="section-head"><div><h1 class="screen-title">${L('Pay for order','ชำระเงินออเดอร์')} #${p.order_id}</h1><p>${L('Scan with any Thai banking app. The amount is filled in for you.','สแกนด้วยแอปธนาคารใดก็ได้ ยอดเงินใส่ให้แล้ว')}</p></div></div>
-  ${p.groups.map(g=>`<section class="panel" style="margin-bottom:14px;text-align:center"><h2 style="margin-top:0">${esc(g.store_name)}</h2>${g.qr?`<img class="cm-qr" src="${g.qr}" alt="PromptPay QR ${esc(g.store_name)}"><div style="font-size:28px;font-weight:800;margin:8px 0">฿${Number(g.amount).toLocaleString(undefined,{minimumFractionDigits:2})}</div><div class="sub">${L('Pay to PromptPay','โอนไปที่ PromptPay')} ${esc(g.payee)}. ${L('Check the account name shown in your banking app before you confirm.','ตรวจชื่อบัญชีที่แอปธนาคารแสดงก่อนกดยืนยัน')}</div>`:`<div class="notice warn" style="text-align:left">${g.configured?L('QR is not available right now.','ยังสร้าง QR ไม่ได้ในขณะนี้'):L('This seller has not set up PromptPay yet. Ask the seller in the community chat or contact support before you pay.','ผู้ขายยังไม่ได้ตั้งค่า PromptPay กรุณาติดต่อผู้ขายหรือฝ่ายช่วยเหลือก่อนโอนเงิน')}</div><div style="font-size:22px;font-weight:800;margin-top:8px">฿${Number(g.amount).toLocaleString(undefined,{minimumFractionDigits:2})}</div>`}</section>`).join('')}
+  ${state._slipMsg?`<div class="notice ${state._slipMsg.ok?'good':'warn'}" style="margin-bottom:12px">${esc(L(state._slipMsg.en,state._slipMsg.th))}</div>`:''}
+  ${p.groups.map(g=>g.status==='paid'?`<section class="panel" style="margin-bottom:14px;text-align:center"><h2 style="margin-top:0">${esc(g.store_name)}</h2><div class="notice good">✓ ${L('Paid','ชำระแล้ว')} ฿${Number(g.amount).toLocaleString(undefined,{minimumFractionDigits:2})}</div></section>`:`<section class="panel" style="margin-bottom:14px;text-align:center"><h2 style="margin-top:0">${esc(g.store_name)}</h2>${g.qr?`<img class="cm-qr" src="${g.qr}" alt="PromptPay QR ${esc(g.store_name)}"><div style="font-size:28px;font-weight:800;margin:8px 0">฿${Number(g.amount).toLocaleString(undefined,{minimumFractionDigits:2})}</div><div class="sub">${L('Pay to PromptPay','โอนไปที่ PromptPay')} ${esc(g.payee)}. ${L('Check the account name shown in your banking app before you confirm.','ตรวจชื่อบัญชีที่แอปธนาคารแสดงก่อนกดยืนยัน')}</div>`:`<div class="notice warn" style="text-align:left">${g.configured?L('QR is not available right now.','ยังสร้าง QR ไม่ได้ในขณะนี้'):L('This seller has not set up PromptPay yet. Ask the seller in the community chat or contact support before you pay.','ผู้ขายยังไม่ได้ตั้งค่า PromptPay กรุณาติดต่อผู้ขายหรือฝ่ายช่วยเหลือก่อนโอนเงิน')}</div><div style="font-size:22px;font-weight:800;margin-top:8px">฿${Number(g.amount).toLocaleString(undefined,{minimumFractionDigits:2})}</div>`}</section>`).join('')}
   ${p.groups.length>1?`<div class="notice warn">${L('This order has items from several shops. Pay each shop separately with its own QR, then upload your slips.','ออเดอร์นี้มีสินค้าจากหลายร้าน ให้โอนแยกร้านตาม QR ของแต่ละร้าน แล้วอัปโหลดสลิป')}</div>`:''}
-  <div class="notice">${L('Collectra does not hold your money. You pay the seller directly, then upload your slip so we can match it. Never pay outside the amounts shown here.','Collectra ไม่ได้ถือเงินของคุณ คุณโอนให้ผู้ขายโดยตรง แล้วอัปโหลดสลิปเพื่อให้ระบบจับคู่ อย่าโอนนอกเหนือยอดที่แสดงไว้')}</div>
-  <div class="toolbar" style="margin-top:12px"><label class="btn btn-blue">${L('Upload payment slip','อัปโหลดสลิป')}<input hidden type="file" accept="image/*" onchange="paySlip(${p.order_id},this.files[0])"></label><button class="btn btn-outline" onclick="setPage('orders')">${L('I will upload later','อัปโหลดทีหลัง')}</button></div>`);
+  <div class="notice">${p.auto_verify?L('After you pay, upload the original slip. We check it with the bank automatically and your order is confirmed in seconds.','โอนเสร็จแล้วอัปโหลดสลิป ระบบจะตรวจกับธนาคารให้อัตโนมัติ ยืนยันออเดอร์ภายในไม่กี่วินาที'):L('Collectra does not hold your money. You pay the seller directly, then upload your slip so we can match it. Never pay outside the amounts shown here.','Collectra ไม่ได้ถือเงินของคุณ คุณโอนให้ผู้ขายโดยตรง แล้วอัปโหลดสลิปเพื่อให้ระบบจับคู่ อย่าโอนนอกเหนือยอดที่แสดงไว้')}</div>
+  <div class="toolbar" style="margin-top:12px"><label class="btn btn-blue">${L('Upload payment slip','อัปโหลดสลิป')}<input hidden type="file" accept="image/*" onchange="paySlip(${p.order_id},this.files[0])"></label><button class="btn btn-outline" onclick="state._slipMsg=null;setPage('orders')">${p.payment_status==='paid'?L('Back to orders','กลับไปคำสั่งซื้อ'):L('I will upload later','อัปโหลดทีหลัง')}</button></div>`);
 }
-async function paySlip(id,file){if(!file)return;await uploadOrderFile(id,'slip',file);setPage('orders')}
+async function paySlip(id,file){
+  if(!file)return;toast(L('Checking your slip with the bank…','กำลังตรวจสลิปกับธนาคาร…'));
+  try{const r=await uploadOrderFile(id,'slip',file,true);state._slipMsg=r&&r.message?{ok:!!r.verified,en:r.message.en,th:r.message.th}:null}catch(e){state._slipMsg={ok:false,en:e.message,th:e.message}}
+  state._pay=null;state._payId=null;setPage('pay/'+id);render()
+}
+const PAY_CHECK_TXT={amount_mismatch:['amount does not match','ยอดไม่ตรง'],receiver_mismatch:['receiver does not match','ผู้รับไม่ตรง'],duplicate_slip:['slip already used','สลิปซ้ำ'],slip_pending:['bank not updated yet, try again in a few minutes','ธนาคารยังไม่อัปเดต ลองใหม่ใน 2-5 นาที'],qrcode_not_found:['QR on slip unreadable','อ่าน QR ในสลิปไม่ได้'],too_old:['transfer older than order','โอนก่อนสั่งซื้อ'],unavailable:['sent to manual review','ส่งตรวจสอบโดยทีมงาน']};
+function payLabel(o){
+  const m={pending:['Waiting for payment','รอชำระเงิน'],slip_uploaded:['Slip received, waiting for confirmation','ได้รับสลิปแล้ว รอยืนยัน'],partially_paid:['Partly paid (some shops still unpaid)','ชำระบางร้านแล้ว'],paid:['Paid ✓','ชำระแล้ว ✓'],rejected:['Payment rejected','การชำระเงินถูกปฏิเสธ']}[o.payment_status]||[o.payment_status,o.payment_status];
+  const c=o.payment_status!=='paid'&&PAY_CHECK_TXT[o.pay_check];
+  return L('Payment: ','การชำระเงิน: ')+L(m[0],m[1])+(c?' · '+L(c[0],c[1]):'')
+}
 
 /* ================= community chat ================= */
 const CHAT={channel:'general',channels:null,last:0,timer:null,busy:false,meId:null,gen:0};
@@ -161,6 +172,16 @@ function adminChatHtml(d){
 async function decideChat(id,action){
   if(action!=='dismiss'&&!confirm(action==='mute'?'Delete this message and mute the author for 24 hours?':'Delete this message?'))return;
   try{const r=await api('/api/admin/chat-decision',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:JSON.stringify({id,action})});toast(r.outcome);loadAdmin()}catch(e){toast(e.message)}
+}
+
+/* ================= admin: payments waiting for a human ================= */
+function adminPaymentsHtml(d){
+  const pr=d.payments_review||[];
+  return `<section><h2>Payments to confirm (${pr.length})</h2><p class="sub">${d.auto_verify?'Automatic slip checking is ON. These are slips it could not confirm.':'Automatic slip checking is OFF. Check each slip against your bank, then confirm.'}</p>${pr.map(o=>`<div class="admin-row" style="display:block"><div><strong>Order #${o.id}</strong> <span class="sub">฿${Number(o.total).toLocaleString()} · ${new Date(o.created_at).toLocaleString()} · ${esc(o.pay_check||'')}</span></div>${o.slip_url?`<div style="margin:6px 0"><a href="${esc(o.slip_url)}" target="_blank" rel="noopener">View latest slip</a></div>`:''}${o.groups.map(g=>`<div class="order-row"><div class="grow">${esc(g.store_name)} · ฿${Number(g.amount).toLocaleString()} · ${esc(g.status)}</div>${g.status==='paid'?'':`<button class="btn btn-outline" onclick="decidePayment(${o.id},${g.store_id},'paid')">Mark paid</button><button class="btn btn-outline" onclick="decidePayment(${o.id},${g.store_id},'rejected')">Reject</button>`}</div>`).join('')}</div>`).join('')||'<div class="sub">Nothing waiting.</div>'}</section>`;
+}
+async function decidePayment(oid,sid,decision){
+  if(!confirm(decision==='paid'?'Mark this shop as paid? Only do this after you saw the money in the seller account.':'Reject this payment?'))return;
+  try{await api('/api/admin/payment-decision',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:JSON.stringify({order_id:oid,store_id:sid,decision})});toast('OK');loadAdmin()}catch(e){toast(e.message)}
 }
 
 /* ================= called after every render ================= */

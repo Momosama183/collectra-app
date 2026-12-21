@@ -17,6 +17,7 @@ ID_DIR=DATA/'private'/'ids'   # national-ID photos live here, never under a publ
 from services.db import init_db, connect, now_iso
 from services.ai_service import AIService
 from services import id_check
+from services import slipverify
 
 
 def load_env():
@@ -105,8 +106,26 @@ TRACK_LOG={}; REPORT_LOG={}
 
 def shipped_orders(con,store_id):
     return con.execute('''SELECT COUNT(DISTINCT o.id) c FROM orders o JOIN order_items oi ON oi.order_id=o.id
-        JOIN products p ON p.id=oi.product_id WHERE p.store_id=? AND o.payment_status!='pending' AND o.tracking_number!=''
+        JOIN products p ON p.id=oi.product_id WHERE p.store_id=? AND o.payment_status NOT IN ('pending','rejected') AND o.tracking_number!=''
         ''',(store_id,)).fetchone()['c']
+
+SLIP_LOG={}
+def order_groups(con,oid):
+    """One payment line per shop in an order (created on demand for orders made before this feature)."""
+    for r in con.execute('''SELECT p.store_id, SUM(oi.unit_price*oi.qty) amt FROM order_items oi JOIN products p ON p.id=oi.product_id
+        WHERE oi.order_id=? GROUP BY p.store_id''',(oid,)).fetchall():
+        con.execute('INSERT OR IGNORE INTO order_payments(order_id,store_id,amount) VALUES(?,?,?)',(oid,r['store_id'],round(r['amt'],2)))
+    out=[]
+    for r in con.execute('''SELECT op.*,s.name store_name,s.promptpay_id pid FROM order_payments op LEFT JOIN stores s ON s.id=op.store_id
+        WHERE op.order_id=? ORDER BY op.store_id''',(oid,)).fetchall():
+        out.append({'store_id':r['store_id'],'store_name':r['store_name'] or '-','amount':r['amount'],'pid':r['pid'] or '','paid':r['status']=='paid','status':r['status'],'trans_ref':r['trans_ref']})
+    return out
+
+def refresh_order_payment(con,oid):
+    gs=order_groups(con,oid); paid=[g for g in gs if g['paid']]
+    if gs and len(paid)==len(gs): con.execute("UPDATE orders SET payment_status='paid',status=CASE WHEN status='Awaiting Payment' THEN 'Paid' ELSE status END WHERE id=?",(oid,))
+    elif paid: con.execute("UPDATE orders SET payment_status='partially_paid' WHERE id=?",(oid,))
+    return gs
 
 def months_since(iso):
     try:
@@ -579,10 +598,11 @@ class Handler(BaseHTTPRequestHandler):
                     WHERE oi.order_id=? GROUP BY p.store_id ORDER BY p.store_id''',(oid,)).fetchall():
                     st=con.execute('SELECT id,name,promptpay_id FROM stores WHERE id=?',(r['store_id'],)).fetchone()
                     amt=round(r['amt'],2); g={'store_id':r['store_id'],'store_name':st['name'] if st else '-','amount':amt,'configured':bool(st and st['promptpay_id'])}
+                    og=[x for x in order_groups(con,oid) if x['store_id']==r['store_id']]; g['status']=og[0]['status'] if og else 'unpaid'
                     if g['configured'] and segno:
                         g['qr']=qr_data_uri(promptpay_payload(st['promptpay_id'],amt)); g['payee']=mask_pid(st['promptpay_id'])
                     groups.append(g)
-                return self.send_json({'order_id':oid,'total':round(o['total'],2),'payment_status':o['payment_status'],'groups':groups,'qr_available':bool(segno)})
+                con.commit(); return self.send_json({'order_id':oid,'total':round(o['total'],2),'payment_status':o['payment_status'],'groups':groups,'qr_available':bool(segno),'auto_verify':slipverify.enabled(),'pay_check':o['pay_check'] if 'pay_check' in o.keys() else ''})
             if path=='/api/seller/challenge': return self.send_json(make_challenge())
             if path=='/api/seller/me':
                 auth=self.seller_auth(con)
@@ -602,7 +622,11 @@ class Handler(BaseHTTPRequestHandler):
                 for r in rows:
                     d=dict(r); d.pop('device_id',None)
                     d['ship_to']=None
-                    if r['payment_status']!='pending' and r['address_id']:
+                    order_groups(con,r['id']); op=con.execute('SELECT status,amount FROM order_payments WHERE order_id=? AND store_id=?',(r['id'],st['id'])).fetchone()
+                    d['store_payment']=op['status'] if op else ''; d['store_amount']=op['amount'] if op else None
+                    reveal=(op['status']=='paid') if op else False
+                    if not reveal and r['payment_status']=='slip_uploaded' and not slipverify.enabled(): reveal=True
+                    if reveal and r['address_id']:
                         ad=con.execute('SELECT name,phone,line1,district,city,province,postal FROM addresses WHERE id=?',(r['address_id'],)).fetchone()
                         d['ship_to']=dict(ad) if ad else None
                     d['items']=[dict(x) for x in con.execute('''SELECT oi.* FROM order_items oi
@@ -637,7 +661,11 @@ class Handler(BaseHTTPRequestHandler):
                     LEFT JOIN products p ON p.id=r.product_id ORDER BY (r.status='open') DESC, r.due_at ASC, r.id DESC LIMIT 100''').fetchall()]
                 for r in reports: r.pop('reporter',None)
                 strikes=[dict(r) for r in con.execute('SELECT k.*,s.name store_name FROM strikes k LEFT JOIN stores s ON s.id=k.store_id ORDER BY k.id DESC LIMIT 100').fetchall()]
-                return self.send_json({'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
+                pay_review=[]
+                for r in con.execute("SELECT id,total,slip_url,pay_check,created_at,payment_status FROM orders WHERE payment_status IN ('slip_uploaded','partially_paid') ORDER BY id DESC LIMIT 50").fetchall():
+                    o=dict(r); o['groups']=[{k:g[k] for k in ('store_id','store_name','amount','status')} for g in order_groups(con,r['id'])]; pay_review.append(o)
+                con.commit()
+                return self.send_json({'payments_review':pay_review,'auto_verify':slipverify.enabled(),'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
                     'chat_flags':[dict(r) for r in con.execute('''SELECT f.id,f.message_id,f.reason,f.created_at,m.text,m.name,m.author,m.channel,m.deleted,
                         (SELECT COUNT(*) FROM chat_flags f2 WHERE f2.message_id=f.message_id) n FROM chat_flags f JOIN chat_messages m ON m.id=f.message_id
                         WHERE f.status='open' ORDER BY f.id DESC LIMIT 50''').fetchall()]})
@@ -911,6 +939,7 @@ class Handler(BaseHTTPRequestHandler):
                 for sid_ in {p['store_id'] for p,_ in resolved}:
                     sv=str(srcmap.get(str(sid_),''))
                     if SRC_RE.match(sv): con.execute('INSERT INTO link_events(store_id,src,kind,created_at) VALUES(?,?,?,?)',(sid_,sv,'order',now_iso()))
+                order_groups(con,oid)
                 con.commit(); return self.send_json({'ok':True,'order_id':oid,'total':round(total,2)})
             if path=='/api/evidence-step-check':
                 if not (self.buyer_owner(con) or self.seller_auth(con)): return self.send_json({'error':NEED_LOGIN},401)
@@ -936,12 +965,33 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({'error':'This order does not belong to your account'},403)
                     if not mime.startswith('image/'):
                         return self.send_json({'error':'Payment slip must be an image'},400)
+                    orow=con.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
+                    verify_on=slipverify.enabled(); vcode='disabled'
+                    if verify_on and not rate_ok(SLIP_LOG,str(oid),6):
+                        return self.send_json({'error':slipverify.message('rate_limited')['en'],'pay_check':'rate_limited','message':slipverify.message('rate_limited')},429)
                     saved_path,url=save_upload(fn,blob)
                     ai_result=ai_call(AI.verify_slip,AI_FALLBACKS['review'],saved_path)
-                    con.execute('''UPDATE orders SET slip_url=?,payment_status=?,
+                    groups=order_groups(con,oid); hit=None
+                    if verify_on:
+                        vres=slipverify.verify(blob,mime,fn)
+                        ref=vres.get('trans_ref') or ''
+                        owner=con.execute('SELECT 1 FROM slip_refs WHERE trans_ref=?',(ref,)).fetchone() if (vres.get('ok') and ref) else None
+                        if vres.get('ok') and not ref: vres={'ok':False,'code':'unavailable'}
+                        elif vres.get('code') in ('network_error','error','unauthorized','quota_exceeded','disabled') or str(vres.get('code','')).startswith(('http_','slipok_')): vres={'ok':False,'code':'unavailable'}
+                        j=slipverify.judge(vres,groups,orow['created_at'],owner); vcode=j['code']; hit=j['group']
+                        if hit:
+                            try: con.execute('INSERT INTO slip_refs(trans_ref,order_id,store_id,amount,created_at) VALUES(?,?,?,?,?)',(ref,oid,hit['store_id'],hit['amount'],now_iso()))
+                            except sqlite3.IntegrityError: hit=None; vcode='duplicate_slip'
+                        if hit:
+                            con.execute("UPDATE order_payments SET status='paid',trans_ref=?,method='slip_api',slip_url=?,paid_at=? WHERE order_id=? AND store_id=?",(ref,url,now_iso(),oid,hit['store_id']))
+                    con.execute('''UPDATE orders SET slip_url=?,payment_status=CASE WHEN payment_status IN ('paid','partially_paid') THEN payment_status ELSE 'slip_uploaded' END,pay_check=?,
                         slip_ai_status=?,slip_ai_confidence=?,slip_ai_summary=?,slip_ai_json=? WHERE id=?''',
-                        (url,'slip_uploaded',ai_result.get('status',''),ai_result.get('confidence',0),
+                        (url,vcode,ai_result.get('status',''),ai_result.get('confidence',0),
                          ai_result.get('summary',''),json.dumps(ai_result),oid))
+                    refresh_order_payment(con,oid)
+                    st_now=con.execute('SELECT payment_status FROM orders WHERE id=?',(oid,)).fetchone()['payment_status']
+                    con.commit()
+                    return self.send_json({'ok':True,'url':url,'ai':ai_result,'verified':bool(hit),'pay_check':vcode,'payment_status':st_now,'message':slipverify.message(vcode),'store':hit['store_name'] if hit else ''})
                 else:
                     if not mime.startswith('video/'):
                         return self.send_json({'error':'Packing and unboxing evidence must be a video'},400)
@@ -1190,6 +1240,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not m: return self.send_json({'error':'Message not found'},404)
                 if m['author']==who: return self.send_json({'error':'You cannot report your own message'},400)
                 con.execute('INSERT OR IGNORE INTO chat_flags(message_id,reporter,reason,created_at) VALUES(?,?,?,?)',(mid,who,clean_text(d.get('reason'),200),now_iso()))
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/admin/payment-decision':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); oid=int(d.get('order_id',0) or 0); sid=int(d.get('store_id',0) or 0); act=d.get('decision')
+                if act not in ('paid','rejected'): return self.send_json({'error':'Unknown decision'},400)
+                if not con.execute('SELECT 1 FROM orders WHERE id=?',(oid,)).fetchone(): return self.send_json({'error':'Order not found'},404)
+                order_groups(con,oid)
+                if not con.execute('SELECT 1 FROM order_payments WHERE order_id=? AND store_id=?',(oid,sid)).fetchone(): return self.send_json({'error':'No such shop in this order'},404)
+                con.execute('UPDATE order_payments SET status=?,method=?,paid_at=?,note=? WHERE order_id=? AND store_id=?',(act,'admin',now_iso(),clean_text(d.get('note'),200),oid,sid))
+                gs=refresh_order_payment(con,oid)
+                if act=='rejected' and not any(g['paid'] for g in gs): con.execute("UPDATE orders SET payment_status='rejected' WHERE id=?",(oid,))
                 con.commit(); return self.send_json({'ok':True})
             if path=='/api/admin/chat-decision':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)

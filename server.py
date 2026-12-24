@@ -586,6 +586,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not auth: return self.send_json({'error':'Please log in as a seller'},401)
                 sel,st=auth
                 return self.send_json({'id':st['id'],'name':st['name'],'description':st['description'],'logo_url':st['logo_url'],'promptpay_masked':mask_pid(st['promptpay_id']) if st['promptpay_id'] else '','promptpay_set':bool(st['promptpay_id'])})
+            if path=='/api/seller/products':
+                auth=self.seller_auth(con)
+                if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                sel,st=auth
+                return self.send_json({'cap_price':CAP_PRICE if shipped_orders(con,st['id'])<CAP_ORDERS else 0,'products':[dict(r) for r in con.execute(
+                    'SELECT id,title,category,price,stock,condition,image_url,created_at FROM products WHERE store_id=? AND removed=0 ORDER BY id DESC',(st['id'],)).fetchall()]})
             if path=='/api/order-pay':
                 device=self.buyer_verified_owner(con)
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
@@ -1175,6 +1181,51 @@ class Handler(BaseHTTPRequestHandler):
                         'The PromptPay number for your Collectra shop was just changed. If this was not you, change your password now and contact Collectra support.\n\nเลข PromptPay ของร้านคุณบน Collectra เพิ่งถูกเปลี่ยน หากไม่ใช่คุณ กรุณาเปลี่ยนรหัสผ่านทันทีและติดต่อทีมงาน')
                 con.execute('UPDATE stores SET description=?,promptpay_id=? WHERE id=?',(desc,new_pid,st['id']))
                 con.commit(); return self.send_json({'ok':True,'promptpay_masked':mask_pid(new_pid) if new_pid else ''})
+            if path=='/api/seller/product-update':
+                auth=self.seller_auth(con)
+                if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                sel,st=auth; d=self.read_json()
+                try: pid_=int(d.get('id',0))
+                except (TypeError,ValueError): pid_=0
+                p_=con.execute('SELECT * FROM products WHERE id=? AND store_id=? AND removed=0',(pid_,st['id'])).fetchone()
+                if not p_: return self.send_json({'error':'Listing not found'},404)
+                if d.get('remove'):
+                    con.execute('UPDATE products SET removed=1 WHERE id=?',(pid_,)); con.commit(); return self.send_json({'ok':True,'removed':True})
+                try: price=round(float(d.get('price',p_['price'])),2); stock=int(d.get('stock',p_['stock']))
+                except (TypeError,ValueError): return self.send_json({'error':'Price and stock must be numbers'},400)
+                if price<=0: return self.send_json({'error':'Price must be more than 0'},400)
+                if stock<0 or stock>9999: return self.send_json({'error':'Stock must be between 0 and 9999'},400)
+                if price>CAP_PRICE and price>p_['price'] and shipped_orders(con,st['id'])<CAP_ORDERS:
+                    return self.send_json({'error':f'New sellers can list items up to {CAP_PRICE} THB until {CAP_ORDERS} orders have shipped. ผู้ขายใหม่ลงขายได้ไม่เกิน {CAP_PRICE} บาทต่อชิ้น จนกว่าจะจัดส่งครบ {CAP_ORDERS} ออเดอร์'},400)
+                con.execute('UPDATE products SET price=?,stock=? WHERE id=?',(price,stock,pid_)); con.commit(); return self.send_json({'ok':True})
+            if path in ('/api/buyer/change-email','/api/seller/change-email'):
+                d=self.read_json(); kind='buyer' if path.startswith('/api/buyer') else 'seller'
+                if kind=='buyer':
+                    acct=self.buyer_auth(con)
+                    if not acct: return self.send_json({'error':NEED_LOGIN},401)
+                else:
+                    a=self.seller_auth(con)
+                    if not a: return self.send_json({'error':'Please log in as a seller'},401)
+                    acct=a[0]
+                new=(d.get('new_email') or '').strip().lower()
+                if not EMAIL_RE.match(new) or len(new)>120: return self.send_json({'error':'Enter a valid email address'},400)
+                key='ce:'+kind+str(acct['id']); rec=LOGIN_FAILS.get(key,[0,0])
+                if rec[1]>time.time(): return self.send_json({'error':'Too many wrong passwords. Please wait a few minutes.'},429)
+                if not check_password(d.get('password') or '',acct['password_hash'],acct['password_salt']):
+                    rec[0]+=1
+                    if rec[0]>=MAX_FAILS: rec=[0,time.time()+LOCK_SECONDS]
+                    LOGIN_FAILS[key]=rec; return self.send_json({'error':'Your password is not correct'},403)
+                LOGIN_FAILS.pop(key,None)
+                if new==(acct['email'] or '').lower(): return self.send_json({'error':'That is already your email'},400)
+                if con.execute(f'SELECT 1 FROM {kind}s WHERE email=? AND id!=?',(new,acct['id'])).fetchone(): return self.send_json({'error':'Another account already uses this email'},409)
+                old=acct['email']
+                con.execute(f'UPDATE {kind}s SET email=?,email_verified=0 WHERE id=?',(new,acct['id']))
+                kill_sessions(con,kind,acct['id'],sha(self.headers.get('Authorization','')[7:].strip()))
+                deliver_verification(con,kind,acct['id'],new,self.public_base())
+                con.commit()
+                notify(old,'Your Collectra email was changed',f'The email on your Collectra account was changed to {new}. If this was not you, reset your password right away and contact support.')
+                ver=bool(con.execute(f'SELECT email_verified FROM {kind}s WHERE id=?',(acct['id'],)).fetchone()[0])
+                return self.send_json({'ok':True,'email':new,'email_verified':ver})
             if path in ('/api/buyer/change-password','/api/seller/change-password'):
                 d=self.read_json(); kind='buyer' if path.startswith('/api/buyer') else 'seller'
                 if kind=='buyer':

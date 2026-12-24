@@ -58,11 +58,19 @@ function securityPage(){
   const who=buyer?'buyer':'seller';
   return shell(`<button class="ghost" onclick="setPage('${buyer?'profile':'seller-dashboard'}')">← ${L('Back','ย้อนกลับ')}</button><div class="section-head"><div><h1 class="screen-title">${L('Password & security','รหัสผ่านและความปลอดภัย')}</h1></div></div>
   <div class="grid-2"><section class="panel"><h2>${L('Change password','เปลี่ยนรหัสผ่าน')}</h2><form class="form-grid" onsubmit="changePw(event,'${who}')"><div class="field"><label>${L('Current password','รหัสผ่านปัจจุบัน')}</label><input name="old" type="password" autocomplete="current-password" required></div><div class="field"><label>${L('New password (8+ characters)','รหัสผ่านใหม่ (อย่างน้อย 8 ตัว)')}</label><input name="new1" type="password" minlength="8" autocomplete="new-password" required></div><div class="field"><label>${L('Confirm new password','ยืนยันรหัสผ่านใหม่')}</label><input name="new2" type="password" minlength="8" autocomplete="new-password" required></div><button class="btn btn-blue">${L('Change password','เปลี่ยนรหัสผ่าน')}</button><div id="pwMsg"></div></form><p class="sub" style="margin-top:10px">${L('Other devices are logged out when you change it.','อุปกรณ์อื่นจะถูกออกจากระบบเมื่อเปลี่ยนรหัสผ่าน')}</p></section>
+  <section class="panel"><h2>${L('Change email','เปลี่ยนอีเมล')}</h2><form class="form-grid" onsubmit="changeEmail(event,'${who}')"><div class="field"><label>${L('New email','อีเมลใหม่')}</label><input name="new_email" type="email" autocomplete="email" required></div><div class="field"><label>${L('Your password','รหัสผ่านของคุณ')}</label><input name="password" type="password" autocomplete="current-password" required></div><button class="btn btn-blue">${L('Change email','เปลี่ยนอีเมล')}</button><div id="emMsg"></div></form><p class="sub" style="margin-top:10px">${L('We send a new confirmation to the new address. Until you confirm it, some actions stay locked. Other devices are logged out.','ระบบจะส่งการยืนยันไปที่อีเมลใหม่ ก่อนยืนยันบางฟังก์ชันจะถูกล็อก และอุปกรณ์อื่นจะถูกออกจากระบบ')}</p></section>
   <section class="panel yellow"><h2>${L('Log out everywhere','ออกจากระบบทุกอุปกรณ์')}</h2><p>${L('Use this if you lost a phone or signed in on a shared computer.','ใช้เมื่อทำมือถือหาย หรือเข้าสู่ระบบบนเครื่องสาธารณะ')}</p><button class="btn btn-outline" onclick="logoutAll('${who}')">${L('Log out of all devices','ออกจากระบบทุกอุปกรณ์')}</button></section></div>`);
 }
 async function changePw(e,who){
   e.preventDefault();const f=e.target;if(f.new1.value!==f.new2.value)return msgBox('pwMsg',L('New passwords do not match','รหัสผ่านใหม่ไม่ตรงกัน'));
   try{await post('/api/'+who+'/change-password',{old_password:f.old.value,new_password:f.new1.value},ME_HDR());f.reset();msgBox('pwMsg',L('Password changed. Other devices were logged out.','เปลี่ยนรหัสผ่านแล้ว อุปกรณ์อื่นถูกออกจากระบบ'),true)}catch(err){msgBox('pwMsg',err.message)}
+}
+async function changeEmail(e,who){
+  e.preventDefault();const f=e.target;
+  try{const r=await post('/api/'+who+'/change-email',{new_email:f.new_email.value,password:f.password.value},ME_HDR());f.reset();
+    if(who==='buyer'){try{await refreshBuyer()}catch(_){}}
+    msgBox('emMsg',r.email_verified?L('Email changed to ','เปลี่ยนอีเมลเป็น ')+r.email:L('Email changed to ','เปลี่ยนอีเมลเป็น ')+r.email+L('. Check that inbox and confirm it.','. ไปที่กล่องจดหมายนั้นแล้วกดยืนยัน'),true)
+  }catch(err){msgBox('emMsg',err.message)}
 }
 async function logoutAll(who){
   if(!confirm(L('Log out of every device, including this one?','ออกจากระบบทุกอุปกรณ์ รวมถึงเครื่องนี้ใช่ไหม?')))return;
@@ -174,6 +182,32 @@ async function decideChat(id,action){
   try{const r=await api('/api/admin/chat-decision',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:JSON.stringify({id,action})});toast(r.outcome);loadAdmin()}catch(e){toast(e.message)}
 }
 
+/* ================= seller: my listings ================= */
+async function loadMyProducts(){
+  if(state._myProductsBusy)return;state._myProductsBusy=true;
+  try{const r=await api('/api/seller/products',{headers:sellerHeaders(),quiet:true});state._myProducts=r;state._myProductsAt=Date.now()}catch(e){state._myProducts={failed:true,error:e.message};state._myProductsAt=Date.now()}
+  finally{state._myProductsBusy=false}
+  if(state.page==='seller-dashboard')render()
+}
+function sellerListingsPanel(){
+  const m=state._myProducts;
+  if(!m||Date.now()-(state._myProductsAt||0)>30000){if(!state._myProductsBusy)loadMyProducts()}
+  if(!m)return `<section class="panel" style="margin-top:14px"><h2>${L('My listings','สินค้าที่ลงขายของฉัน')}</h2><p class="sub">${L('Loading…','กำลังโหลด…')}</p></section>`;
+  if(m.failed)return `<section class="panel" style="margin-top:14px"><h2>${L('My listings','สินค้าที่ลงขายของฉัน')}</h2><div class="notice bad">${esc(m.error||'')}</div></section>`;
+  const rows=m.products.map(p=>`<div class="order-row" style="align-items:center;gap:10px;flex-wrap:wrap">${p.image_url?`<img src="${esc(p.image_url)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">`:'<div style="width:56px;height:56px;border-radius:10px;background:#eee"></div>'}<div class="grow"><strong>${esc(p.title)}</strong><div class="sub">${esc(p.category)} · ${esc(p.condition)}${p.stock<=0?` · <b>${L('Sold out (hidden from shop)','หมดแล้ว (ไม่แสดงในร้าน)')}</b>`:''}</div></div>
+    <label class="sub">฿ <input id="lp${p.id}" type="number" min="1" step="0.01" value="${p.price}" style="width:90px"></label>
+    <label class="sub">${L('Stock','จำนวน')} <input id="ls${p.id}" type="number" min="0" max="9999" step="1" value="${p.stock}" style="width:70px"></label>
+    <button class="btn btn-outline" onclick="saveListing(${p.id})">${L('Save','บันทึก')}</button><button class="btn btn-outline" onclick="removeListing(${p.id})">${L('Remove','ลบ')}</button></div>`).join('');
+  return `<section class="panel" style="margin-top:14px"><div class="store-title"><h2 style="margin:0">${L('My listings','สินค้าที่ลงขายของฉัน')} (${m.products.length})</h2><button class="btn btn-blue" onclick="setPage('seller-tools')">${L('Upload Listing','ลงขายสินค้าใหม่')}</button></div>${m.cap_price?`<p class="sub">${L('New seller limit: up to ฿'+m.cap_price+' per item until 5 orders have shipped.','ผู้ขายใหม่ลงขายได้ไม่เกิน ฿'+m.cap_price+' ต่อชิ้น จนกว่าจะจัดส่งครบ 5 ออเดอร์')}</p>`:''}<div id="listMsg"></div>${rows||`<div class="empty"><p>${L('You have not listed anything yet.','ยังไม่มีสินค้าที่ลงขาย')}</p></div>`}</section>`;
+}
+async function saveListing(id){
+  try{await post('/api/seller/product-update',{id,price:document.getElementById('lp'+id).value,stock:document.getElementById('ls'+id).value},sellerHeaders());toast(L('Saved','บันทึกแล้ว'));state._myProducts=null;try{state.products=await api('/api/products')}catch(_){}render()}catch(e){msgBox('listMsg',e.message)}
+}
+async function removeListing(id){
+  if(!confirm(L('Remove this listing from your shop?','ลบสินค้านี้ออกจากร้านใช่ไหม?')))return;
+  try{await post('/api/seller/product-update',{id,remove:true},sellerHeaders());toast(L('Removed','ลบแล้ว'));state._myProducts=null;try{state.products=await api('/api/products')}catch(_){}render()}catch(e){msgBox('listMsg',e.message)}
+}
+
 /* ================= admin: payments waiting for a human ================= */
 function adminPaymentsHtml(d){
   const pr=d.payments_review||[];
@@ -186,6 +220,8 @@ async function decidePayment(oid,sid,decision){
 
 /* ================= called after every render ================= */
 function communityAfterRender(){
+  // keep the Shops page fresh: new shops appear without a manual reload
+  if(state.page==='shops'&&Date.now()-(state._storesAt||0)>8000){state._storesAt=Date.now();api('/api/stores',{quiet:true}).then(x=>{state.stores=x;if(state.page==='shops')render()}).catch(()=>{})}
   if(state.page==='community'){chatInit()}else chatStop();
   // show/hide password on every password field
   document.querySelectorAll('input[type=password]').forEach(inp=>{

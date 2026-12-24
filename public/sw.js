@@ -1,4 +1,4 @@
-const CACHE='collectra-v14-slipcheck';
+const CACHE='collectra-v15-listings';
 const CORE=['/','/styles.css','/app.js','/cardcrop.js','/trust.js','/community.js','/assets/collectra-logo.png','/assets/icon-192.png'];
 self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(CACHE).then(c=>c.addAll(CORE)))});
 self.addEventListener('activate',e=>e.waitUntil(Promise.all([caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))),self.clients.claim()])));

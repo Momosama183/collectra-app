@@ -134,6 +134,8 @@ FEE_PCT=float(os.getenv('COLLECTRA_FEE_PCT','0'))               # Collectra's co
 MIN_PAYOUT=float(os.getenv('COLLECTRA_MIN_PAYOUT','100'))
 DISPUTE_REASONS=('fake','not_as_described','not_received','other')
 GW_LOCK=threading.Lock()
+GW_FAIL={}
+GW_BACKOFF=int(os.getenv('COLLECTRA_GW_BACKOFF','20') or 20)
 BANKS=('KBANK','SCB','KTB','BBL','BAY','TTB','GSB','CIMB','UOB','KKP','LH','BAAC','GHB','ICBC','TISCO','OTHER')
 
 def gateway_expired(iso):
@@ -308,7 +310,13 @@ def admin_attention(con):
     """Everything that needs a human, with counts. Zero-count items are left out."""
     now=datetime.now(timezone.utc); late=(now-timedelta(hours=LATE_SHIP_HOURS)).isoformat(timespec='seconds')
     def c(sql,*a): return con.execute(sql,a).fetchone()[0]
+    gwe=None
+    try:
+        g=json.loads(state_get(con,'gw_error') or 'null')
+        if g and datetime.fromisoformat(g['at'])>now-timedelta(hours=6): gwe=g['msg']
+    except Exception: gwe=None
     items=[
+      ('gateway','Payment provider refused to create a QR code: '+str(gwe),'ผู้ให้บริการชำระเงินไม่ยอมสร้าง QR: '+str(gwe),1 if gwe else 0,'danger'),
       ('mismatch','Payments that do not match an order (money received, check the provider dashboard)','เงินเข้าแต่ไม่ตรงออเดอร์ ต้องตรวจในหน้าผู้ให้บริการ',c("SELECT COUNT(*) FROM gateway_charges WHERE status='mismatch'"),'danger'),
       ('disputes','Open disputes to decide','ข้อพิพาทที่รอตัดสิน',c("SELECT COUNT(*) FROM disputes WHERE status='open'"),'warn'),
       ('refunds','Refunds to transfer to buyers','เงินที่ต้องโอนคืนผู้ซื้อ',c("SELECT COUNT(*) FROM order_payments WHERE escrow='refund_due'"),'warn'),
@@ -870,12 +878,19 @@ class Handler(BaseHTTPRequestHandler):
                             if not out.get('paid') and con.execute("SELECT 1 FROM gateway_charges WHERE order_id=? AND status='mismatch'",(oid,)).fetchone():
                                 out['qr_error']='payment_needs_review'; ch=None
                             elif not out.get('paid') and (not ch or ch['status']!='pending'):
-                                res=gateway.create_promptpay_charge(oid,round(o['total'],2))
+                                fail=GW_FAIL.get(oid)
+                                if fail and time.time()-fail[0]<GW_BACKOFF: res={'ok':False,'error':fail[1],'cached':True}     # do not hammer the provider while it is refusing
+                                else: res=gateway.create_promptpay_charge(oid,round(o['total'],2))
                                 if res.get('ok'):
+                                    GW_FAIL.pop(oid,None); state_set(con,'gw_error','')
                                     qr=res.get('qr_data') or (gateway.fetch_qr_data_uri(res['qr_url']) if res.get('qr_url') else '')
                                     con.execute('INSERT INTO gateway_charges(charge_id,order_id,amount,status,qr_data,expires_at,created_at) VALUES(?,?,?,?,?,?,?)',(res['charge_id'],oid,round(o['total'],2),'pending',qr,res['expires_at'],now_iso()))
                                     ch=con.execute('SELECT * FROM gateway_charges WHERE charge_id=?',(res['charge_id'],)).fetchone()
-                                else: out['qr_error']=res.get('error','')
+                                else:
+                                    out['qr_error']=res.get('error','')
+                                    if not res.get('cached'):
+                                        GW_FAIL[oid]=(time.time(),res.get('error','')); print('[gateway] could not create a QR for order',oid,':',res.get('error',''),flush=True)
+                                        state_set(con,'gw_error',json.dumps({'at':now_iso(),'msg':str(res.get('error',''))[:160]}))
                             if ch and ch['status']=='pending': out['qr']=ch['qr_data']; out['expires_at']=ch['expires_at']
                         con.commit()
                         if out.get('paid'):

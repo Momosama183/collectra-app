@@ -56,6 +56,7 @@ def mode() -> str:
 
 def _http(method, url, headers, body=None):
     req = urllib.request.Request(url, data=body, method=method)
+    req.add_header('User-Agent', 'Collectra/1.0 (+https://collectra-app.onrender.com)')     # some providers' firewalls reject Python's default agent
     for k, v in headers.items(): req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r: return r.status, json.loads(r.read().decode('utf-8', 'replace') or '{}')

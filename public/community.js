@@ -375,7 +375,7 @@ function communityAfterRender(){
   // keep the Shops page fresh: new shops appear without a manual reload
   if(state.page==='shops'&&Date.now()-(state._storesAt||0)>8000){state._storesAt=Date.now();api('/api/stores',{quiet:true}).then(x=>{state.stores=x;if(state.page==='shops')render()}).catch(()=>{})}
   if(state.page==='community'){chatInit()}else chatStop();
-  if(/^pay\//.test(state.page)&&state._pay&&state._pay.mode==='gateway'&&!state._pay.paid){if(!PAYPOLL.t)PAYPOLL.t=setInterval(payPoll,4000)}else if(PAYPOLL.t){clearInterval(PAYPOLL.t);PAYPOLL.t=0}
+  if(/^pay\//.test(state.page)&&state._pay&&state._pay.mode==='gateway'&&!state._pay.paid&&state._pay.qr){if(!PAYPOLL.t)PAYPOLL.t=setInterval(payPoll,4000)}else if(PAYPOLL.t){clearInterval(PAYPOLL.t);PAYPOLL.t=0}
   const gw=(state._orders||[]).some(o=>o.gateway),gs=document.getElementById('gwHide');
   if(gw&&!gs)document.head.insertAdjacentHTML('beforeend','<style id="gwHide">label.btn:has(input[onchange*="\'slip\'"]){display:none}</style>');else if(!gw&&gs)gs.remove();
   // show/hide password on every password field

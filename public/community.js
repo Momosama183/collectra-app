@@ -370,8 +370,26 @@ async function decidePayment(oid,sid,decision){
 }
 
 /* ================= called after every render ================= */
+// Cart items whose product has sold out / been removed are invisible on the cart page (the list only holds in-stock
+// products) but still counted in the header badge and rejected at checkout. Drop them and trim quantities to stock.
+const CARTFIX={busy:false};
+function cleanCart(){
+  if(!Array.isArray(state.cart)||!state.cart.length||!Array.isArray(state.products)||!state.products.length)return false;
+  let dropped=0,trimmed=0;const out=[];
+  for(const ci of state.cart){
+    const p=state.products.find(x=>x.id===ci.product_id);
+    if(!p||!(p.stock>0)){dropped++;continue}
+    if(ci.qty>p.stock){ci.qty=p.stock;trimmed++}
+    out.push(ci);
+  }
+  if(!dropped&&!trimmed)return false;
+  state.cart=out;saveCart();
+  toast(L('Some items in your cart were sold out or reduced to the stock left.','สินค้าบางรายการในตะกร้าหมดแล้วหรือเหลือน้อยกว่าที่เลือก ระบบปรับตะกร้าให้แล้ว'));
+  return true;
+}
 function communityAfterRender(){
   moveAdminAttn();
+  if(!CARTFIX.busy&&cleanCart()){CARTFIX.busy=true;render();CARTFIX.busy=false;return}
   // keep the Shops page fresh: new shops appear without a manual reload
   if(state.page==='shops'&&Date.now()-(state._storesAt||0)>8000){state._storesAt=Date.now();api('/api/stores',{quiet:true}).then(x=>{state.stores=x;if(state.page==='shops')render()}).catch(()=>{})}
   if(state.page==='community'){chatInit()}else chatStop();

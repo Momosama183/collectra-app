@@ -233,3 +233,18 @@ def charge_id_from_webhook(d) -> str:
             if isinstance(v, str) and v: return v
     inner = data.get('charge') if isinstance(data.get('charge'), dict) else {}
     return str(inner.get('id') or inner.get('chargeId') or '')
+
+
+def can_simulate() -> bool:
+    """Only providers with a documented test-mode 'pretend the buyer paid' call, and only in test mode."""
+    return provider() == 'xendit' and mode() == 'test'
+
+
+def simulate_payment(charge_id: str, amount_thb: float) -> dict:
+    """TEST MODE ONLY. Ask Xendit to pretend the buyer paid this QR. Xendit then marks the payment request successful a moment
+    later; our scheduler (or the pay page) notices by asking Xendit, exactly as it would for a real payment."""
+    if not can_simulate(): return {'ok': False, 'error': 'not_available'}
+    if not charge_id or not all(ch.isalnum() or ch in '_-' for ch in charge_id): return {'ok': False, 'error': 'bad_id'}
+    st, body = _xendit('POST', f'/v3/payment_requests/{charge_id}/simulate', {'amount': round(float(amount_thb), 2)})
+    if st not in (200, 201, 202): return {'ok': False, 'error': _err(st, body)}
+    return {'ok': True}

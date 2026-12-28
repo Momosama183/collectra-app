@@ -969,7 +969,7 @@ class Handler(BaseHTTPRequestHandler):
                 refunds=[dict(r) for r in con.execute("SELECT op.order_id,op.store_id,op.amount,s.name store_name FROM order_payments op LEFT JOIN stores s ON s.id=op.store_id WHERE op.escrow='refund_due' ORDER BY op.order_id").fetchall()]
                 held=con.execute("SELECT COALESCE(SUM(amount),0) a FROM order_payments WHERE escrow IN ('held','disputed')").fetchone()['a']
                 owed=con.execute("SELECT COALESCE(SUM(amount),0) a FROM seller_ledger").fetchone()['a']
-                escrow={'on':gateway.enabled(),'mode':gateway.mode(),'held':round(held,2),'owed_to_sellers':round(owed,2),'release_days':RELEASE_DAYS,'fee_pct':FEE_PCT,'disputes':disputes,'payouts':payouts,'refunds':refunds}
+                escrow={'on':gateway.enabled(),'mode':gateway.mode(),'held':round(held,2),'owed_to_sellers':round(owed,2),'release_days':RELEASE_DAYS,'fee_pct':FEE_PCT,'disputes':disputes,'payouts':payouts,'refunds':refunds,'can_simulate':gateway.can_simulate(),'pending_charges':[dict(r) for r in con.execute("SELECT charge_id,order_id,amount,created_at FROM gateway_charges WHERE status='pending' ORDER BY created_at DESC LIMIT 8").fetchall()] if gateway.can_simulate() else []}
                 con.commit()
                 return self.send_json({'attention':admin_attention(con),'automation':automation_status(con),'escrow':escrow,'payments_review':pay_review,'auto_verify':slipverify.enabled(),'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
                     'chat_flags':[dict(r) for r in con.execute('''SELECT f.id,f.message_id,f.reason,f.created_at,m.text,m.name,m.author,m.channel,m.deleted,
@@ -1669,6 +1669,14 @@ class Handler(BaseHTTPRequestHandler):
                 mail_admin(con,f'Collectra: payout request {baht(avail)} from {st["name"]}',f'{st["name"]} asked for a payout of {baht(avail)}. Open Admin > Escrow > Seller payouts.','payout_req',pcur.lastrowid)
                 con.execute('INSERT INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(st['id'],0,'payout',-avail,'payout request',now))
                 con.commit(); return self.send_json({'ok':True,'amount':avail})
+            if path=='/api/admin/simulate-payment':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); row=con.execute("SELECT * FROM gateway_charges WHERE charge_id=? AND status='pending'",(str(d.get('charge_id') or ''),)).fetchone()
+                if not row: return self.send_json({'error':'No waiting charge with that id'},404)
+                if not gateway.can_simulate(): return self.send_json({'error':'Simulating a payment is only possible in Xendit test mode. For other providers, mark the charge as paid in the provider dashboard.'},400)
+                res=gateway.simulate_payment(row['charge_id'],row['amount'])
+                if not res.get('ok'): return self.send_json({'error':'The provider refused: '+str(res.get('error',''))[:150]},502)
+                return self.send_json({'ok':True})
             if path=='/api/admin/run-automation':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
                 return self.send_json({'ok':True,'ran':scheduler_tick()})

@@ -210,11 +210,22 @@ async function requestPayout(){
   try{const r=await post('/api/seller/payout-request',{},sellerHeaders());toast(L('Payout requested. The team will transfer it soon.','ส่งคำขอถอนแล้ว ทีมงานจะโอนให้เร็วๆ นี้'));state._bal=null;loadBalance()}catch(err){toast(err.message)}
 }
 /* admin: escrow overview, disputes, refunds, payouts */
+function adminAttentionHtml(d){
+  const a=d.attention||[],au=d.automation||{},mail=au.mail||{};
+  const lv={danger:'bad',warn:'warn',info:'good'};
+  const rows=a.length?a.map(x=>`<div class="admin-row"><div class="grow"><span class="tr-chip ${lv[x.level]||'warn'}">${x.count}</span> ${esc(L(x.en,x.th))}</div></div>`).join(''):`<p class="sub">${L('Nothing needs a human right now. The system is handling everything else by itself.','ตอนนี้ไม่มีอะไรต้องให้คนดู ระบบจัดการส่วนที่เหลือให้เองทั้งหมด')}</p>`;
+  const when=au.last_tick?new Date(au.last_tick).toLocaleString():L('not yet','ยังไม่เคย');
+  const mailTxt=au.smtp?`${L('sent','ส่งแล้ว')} ${mail.sent||0} · ${L('failed','ล้มเหลว')} ${mail.failed||0}`:L('email is not set up, so notifications are skipped','ยังไม่ได้ตั้งค่าอีเมล จึงยังไม่ส่งแจ้งเตือน');
+  return `<section id="adminAttn" class="panel" style="grid-column:1/-1"><h2>${L('Needs attention','ต้องดู')} (${a.reduce((n,x)=>n+x.count,0)})</h2>${rows}
+  <p class="sub" style="margin-top:10px">${L('Automation','ระบบอัตโนมัติ')}: ${au.scheduler===false?L('OFF','ปิดอยู่'):L('ON','เปิดอยู่')} · ${L('last ran','รันล่าสุด')} ${esc(when)} · ${L('Emails','อีเมล')}: ${mailTxt}${au.last_error?` · <span style="color:#b3261e">${esc(au.last_error)}</span>`:''}${au.smtp&&!au.admin_email?` · ${L('Set ADMIN_NOTIFY_EMAIL to get the daily summary.','ตั้ง ADMIN_NOTIFY_EMAIL เพื่อรับสรุปประจำวัน')}`:''}</p>
+  <button class="btn btn-ghost" onclick="runAutomation()">${L('Run automation now','สั่งรันระบบอัตโนมัติตอนนี้')}</button></section>`;
+}
+async function runAutomation(){try{await adminPost('/api/admin/run-automation',{})}catch(e){toast(e.message)}}
 function adminEscrowHtml(d){
-  const e=d.escrow;if(!e)return '';const m=n=>'฿'+Number(n).toLocaleString(undefined,{minimumFractionDigits:2});
+  const e=d.escrow;if(!e)return adminAttentionHtml(d);const m=n=>'฿'+Number(n).toLocaleString(undefined,{minimumFractionDigits:2});
   const rs={fake:'Looks fake',not_as_described:'Not as described',not_received:'Not received',other:'Other'};
   const ds=(e.disputes||[]);
-  return `<section><h2>Escrow</h2><p class="sub">Gateway: ${e.on?'ON ('+esc(e.mode)+')':'OFF (sellers are paid directly)'} · Held for buyers' open orders: <strong>${m(e.held)}</strong> · Owed to sellers (available): <strong>${m(e.owed_to_sellers)}</strong> · Auto-release after ${e.release_days} days · Fee ${e.fee_pct}%</p>
+  return adminAttentionHtml(d)+`<section><h2>Escrow</h2><p class="sub">Gateway: ${e.on?'ON ('+esc(e.mode)+')':'OFF (sellers are paid directly)'} · Held for buyers' open orders: <strong>${m(e.held)}</strong> · Owed to sellers (available): <strong>${m(e.owed_to_sellers)}</strong> · Auto-release after ${e.release_days} days · Fee ${e.fee_pct}%</p>
   <h3>Disputes (${ds.filter(x=>x.status==='open').length} open)</h3>${ds.map(x=>`<div class="admin-row" style="display:block"><div><strong>Order #${x.order_id}</strong> · ${esc(x.store_name||'')} · ${m(x.line_amount||0)} · <span class="tr-chip warn">${esc(rs[x.reason]||x.reason)}</span> ${x.status==='open'?'':'<span class="sub">('+esc(x.status)+': '+esc(x.outcome)+')</span>'}</div>
     ${x.note?`<div class="sub">Buyer: ${esc(x.note)}</div>`:''}<div class="sub">Tracking ${esc(x.tracking_number||'-')} · cross-check ${esc(x.evidence_match_status||'-')} ${x.packing_video_url?`· <a href="${esc(x.packing_video_url)}" target="_blank" rel="noopener">packing video</a>`:''} ${x.unboxing_video_url?`· <a href="${esc(x.unboxing_video_url)}" target="_blank" rel="noopener">unboxing video</a>`:''}</div>
     ${x.status==='open'?`<div class="toolbar" style="margin-top:6px"><button class="btn btn-blue" onclick="decideDispute(${x.id},'release')">Release to seller</button><button class="btn btn-danger" onclick="decideDispute(${x.id},'refund')">Refund buyer</button></div>`:''}</div>`).join('')||'<p class="sub">None.</p>'}
@@ -358,6 +369,7 @@ async function decidePayment(oid,sid,decision){
 
 /* ================= called after every render ================= */
 function communityAfterRender(){
+  moveAdminAttn();
   // keep the Shops page fresh: new shops appear without a manual reload
   if(state.page==='shops'&&Date.now()-(state._storesAt||0)>8000){state._storesAt=Date.now();api('/api/stores',{quiet:true}).then(x=>{state.stores=x;if(state.page==='shops')render()}).catch(()=>{})}
   if(state.page==='community'){chatInit()}else chatStop();
@@ -376,3 +388,10 @@ function communityAfterRender(){
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state.page==='community')chatPoll(false)});
 
 function sellerSettingsTile(){return `<section class="panel" style="margin-top:16px"><h2 style="margin-top:0">${L('Shop settings','ตั้งค่าร้าน')}</h2><p>${L('Shop description, logo and your PromptPay number for payments.','คำอธิบายร้าน โลโก้ และเลข PromptPay สำหรับรับเงิน')}</p><div class="toolbar"><button class="btn btn-blue" onclick="setPage('seller-settings')">${L('Open shop settings','เปิดตั้งค่าร้าน')}</button><button class="btn btn-outline" onclick="setPage('security')">${L('Password & security','รหัสผ่านและความปลอดภัย')}</button></div></section>`}
+
+// the "Needs attention" card is the first thing an admin sees
+function moveAdminAttn(){const aa=document.getElementById('adminAttn'),ab=document.getElementById('adminBody');if(aa&&ab&&ab.firstElementChild!==aa){aa.style.marginTop='20px';ab.insertBefore(aa,ab.firstChild)}}
+(function wrapAdminBody(){
+  const wrap=()=>{if(typeof window.renderAdminBody==='function'&&!window.renderAdminBody._w){const o=window.renderAdminBody;window.renderAdminBody=function(){const r=o.apply(this,arguments);moveAdminAttn();return r};window.renderAdminBody._w=1;return true}return !!(window.renderAdminBody&&window.renderAdminBody._w)};
+  if(!wrap()){window.addEventListener('DOMContentLoaded',wrap);setTimeout(wrap,0)}
+})();

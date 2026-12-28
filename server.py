@@ -136,16 +136,24 @@ DISPUTE_REASONS=('fake','not_as_described','not_received','other')
 GW_LOCK=threading.Lock()
 BANKS=('KBANK','SCB','KTB','BBL','BAY','TTB','GSB','CIMB','UOB','KKP','LH','BAAC','GHB','ICBC','TISCO','OTHER')
 
+def gateway_expired(iso):
+    try: return datetime.fromisoformat(str(iso).replace('Z','+00:00'))<datetime.now(timezone.utc)-timedelta(seconds=30)
+    except Exception: return False
+
 def gateway_mark_paid(con,oid,ch):
     """ch is a charge we just fetched from the provider's API (never a webhook body). Marks every shop line of the order paid and held."""
     o=con.execute('SELECT total FROM orders WHERE id=?',(oid,)).fetchone()
     if not o or not ch.get('ok') or not ch.get('paid'): return False
-    if abs(float(ch.get('amount',0))-round(o['total'],2))>0.01 or ch.get('currency','thb')!='thb': return False
-    if str(ch.get('order_id',''))!=str(oid): return False
+    row=con.execute('SELECT order_id,amount FROM gateway_charges WHERE charge_id=?',(ch['charge_id'],)).fetchone()
+    if not row or row['order_id']!=oid or abs(float(row['amount'])-round(o['total'],2))>0.01: return False   # a charge we created ourselves, for exactly this order total
+    if ch.get('amount') is not None and abs(float(ch['amount'])-round(o['total'],2))>0.01: return False   # and the provider agrees on the amount, when it reports one
+    if (ch.get('currency') or 'thb')!='thb': return False
+    if ch.get('order_id') and str(ch['order_id'])!=str(oid): return False
     now=now_iso(); order_groups(con,oid)
-    con.execute("UPDATE order_payments SET status='paid',method='gateway',trans_ref=?,paid_at=?,escrow='held',held_at=? WHERE order_id=? AND status!='paid'",(ch['charge_id'],now,now,oid))
+    rc=con.execute("UPDATE order_payments SET status='paid',method='gateway',trans_ref=?,paid_at=?,escrow='held',held_at=? WHERE order_id=? AND status!='paid'",(ch['charge_id'],now,now,oid))
     con.execute("UPDATE gateway_charges SET status='successful' WHERE charge_id=?",(ch['charge_id'],))
     refresh_order_payment(con,oid)
+    if rc.rowcount: ev_paid(con,oid)
     return True
 
 def release_line(con,oid,sid,allow=('held',)):
@@ -155,6 +163,7 @@ def release_line(con,oid,sid,allow=('held',)):
     con.execute("UPDATE order_payments SET escrow='released',released_at=?,fee=? WHERE order_id=? AND store_id=?",(now,fee,oid,sid))
     con.execute('INSERT OR IGNORE INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(sid,oid,'sale',r['amount'],'',now))
     if fee>0: con.execute('INSERT OR IGNORE INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(sid,oid,'fee',-fee,'commission',now))
+    ev_released(con,oid,sid,round(r['amount']-fee,2))
     return True
 
 def run_auto_release(con):
@@ -163,6 +172,203 @@ def run_auto_release(con):
     for r in rows: release_line(con,r['order_id'],r['store_id'])
     if rows: con.commit()
     return len(rows)
+
+# ---------------------------------------------------------------- automation: notifications, scheduler, admin attention
+SCHED={'last_tick':'','ticks':0,'last_error':'','last_run':{}}
+DIGEST_HOUR=int(os.getenv('COLLECTRA_DIGEST_HOUR','8') or 8)
+SHIP_NUDGE_HOURS=48
+LATE_SHIP_HOURS=72
+BKK=timezone(timedelta(hours=7))
+
+def site_url(): return os.getenv('COLLECTRA_PUBLIC_URL','').rstrip('/') or 'https://collectra-app.onrender.com'
+def bi(th,en,path=''):
+    link=f'\n\n{site_url()}/{path}' if path else ''
+    return f'{th}{link}\n\n---\n\n{en}{link}\n\nCollectra'
+
+def queue_mail(con,to,subject,body,kind,ref):
+    """Put an email in the outbox (a row per kind+ref+recipient, so it can never be sent twice). The scheduler sends it."""
+    to=(to or '').strip()
+    if not to: return False
+    con.execute('INSERT OR IGNORE INTO outbox(to_addr,subject,body,kind,ref,created_at) VALUES(?,?,?,?,?,?)',(to,subject[:200],body,kind,str(ref),now_iso()))
+    return True
+
+def buyer_email(con,oid):
+    r=con.execute("SELECT b.email FROM orders o JOIN buyers b ON ('buyer:'||b.id)=o.device_id WHERE o.id=?",(oid,)).fetchone()
+    return r['email'] if r else ''
+def store_emails(con,sid): return [r['email'] for r in con.execute("SELECT email FROM sellers WHERE store_id=? AND status='approved'",(sid,)).fetchall()]
+def mail_buyer(con,oid,subject,body,kind,ref=None): queue_mail(con,buyer_email(con,oid),subject,body,kind,ref if ref is not None else oid)
+def mail_store(con,sid,subject,body,kind,ref):
+    for e in store_emails(con,sid): queue_mail(con,e,subject,body,kind,ref)
+def mail_admin(con,subject,body,kind,ref): queue_mail(con,os.getenv('ADMIN_NOTIFY_EMAIL',''),subject,body,kind,ref)
+def baht(n): return '฿{:,.2f}'.format(float(n))
+
+def ev_paid(con,oid):
+    gs=order_groups(con,oid); total=sum(g['amount'] for g in gs)
+    mail_buyer(con,oid,f'Collectra: payment received for order #{oid} / ได้รับเงินออเดอร์ #{oid} แล้ว',
+        bi(f'เราได้รับเงิน {baht(total)} สำหรับออเดอร์ #{oid} แล้ว Collectra พักเงินไว้อย่างปลอดภัยและจะโอนให้ร้านหลังคุณกดยืนยันว่าได้รับของ ร้านจะจัดส่งให้เร็วๆ นี้',
+           f'We received {baht(total)} for order #{oid}. Collectra holds the money safely and pays the shop only after you confirm you received the items. The shop will ship soon.','#orders'),'paid',oid)
+    for g in gs:
+        mail_store(con,g['store_id'],f'Collectra: order #{oid} is paid, please ship / ออเดอร์ #{oid} จ่ายเงินแล้ว กรุณาจัดส่ง',
+            bi(f'ออเดอร์ #{oid} จ่ายเงินแล้ว ยอดของร้านคุณ {baht(g["amount"])} กรุณาแพ็คของ อัดวิดีโอแพ็ค และใส่เลขพัสดุภายใน 2 วัน เงินจะเข้ายอดถอนได้หลังผู้ซื้อกดรับของ หรือ {RELEASE_DAYS} วันหลังคุณใส่เลขพัสดุ',
+               f'Order #{oid} is paid. Your share is {baht(g["amount"])}. Please pack it, record the packing video and add the tracking number within 2 days. The money becomes withdrawable when the buyer confirms receipt, or {RELEASE_DAYS} days after you add tracking.','#seller'),'paid_seller',f'{oid}:{g["store_id"]}')
+
+def ev_shipped(con,oid,tn):
+    mail_buyer(con,oid,f'Collectra: order #{oid} has shipped / ออเดอร์ #{oid} จัดส่งแล้ว',
+        bi(f'ร้านจัดส่งออเดอร์ #{oid} แล้ว เลขพัสดุ {tn} เมื่อได้รับของ กรุณาอัดวิดีโอแกะกล่อง แล้วกด "ยืนยันรับของ" ถ้ามีปัญหาให้กด "แจ้งปัญหา" ก่อนครบ {RELEASE_DAYS} วัน ไม่เช่นนั้นระบบจะโอนเงินให้ร้านอัตโนมัติ',
+           f'The shop shipped order #{oid}. Tracking: {tn}. When it arrives, record an unboxing video and tap "Confirm received". If there is a problem, tap "Report a problem" within {RELEASE_DAYS} days; otherwise the money is paid to the shop automatically.','#orders'),'shipped',oid)
+
+def ev_released(con,oid,sid,net):
+    mail_store(con,sid,f'Collectra: {baht(net)} is now available / เงิน {baht(net)} พร้อมถอนแล้ว',
+        bi(f'เงินจากออเดอร์ #{oid} จำนวน {baht(net)} (หลังหักค่าธรรมเนียม) เข้ายอดถอนได้แล้ว กดขอถอนได้ที่หน้าร้านของคุณ',
+           f'{baht(net)} from order #{oid} (after fees) is now available. Request a payout from your seller dashboard.','#seller'),'released',f'{oid}:{sid}')
+
+def ev_dispute_open(con,oid,sid,reason):
+    mail_store(con,sid,f'Collectra: a buyer reported order #{oid} / ผู้ซื้อแจ้งปัญหาออเดอร์ #{oid}',
+        bi(f'ผู้ซื้อแจ้งปัญหาออเดอร์ #{oid} ({reason}) เงินถูกพักไว้จนกว่าทีมงานจะตรวจสอบ กรุณาเตรียมหลักฐาน (วิดีโอแพ็ค เลขพัสดุ รูปสินค้า) ทีมงานจะติดต่อกลับ',
+           f'A buyer reported order #{oid} ({reason}). The money is on hold until the team reviews it. Please keep your evidence ready (packing video, tracking, photos).','#seller'),'dispute_seller',f'{oid}:{sid}')
+    mail_admin(con,f'Collectra: new dispute on order #{oid}',f'Order #{oid} / shop {sid}: {reason}. Open Admin > Escrow to decide.','dispute_admin',f'{oid}:{sid}')
+
+def ev_dispute_done(con,dp,out):
+    oid,sid=dp['order_id'],dp['store_id']
+    if out=='release':
+        th_b,en_b='ทีมงานตรวจแล้วและตัดสินให้เงินไปที่ร้าน','The team reviewed the case and decided to pay the shop.'
+        th_s,en_s='ทีมงานตรวจแล้วและตัดสินให้ร้านได้รับเงิน เงินเข้ายอดถอนได้แล้ว','The team reviewed the case and decided in your favour. The money is now available.'
+    else:
+        th_b,en_b='ทีมงานตรวจแล้วและตัดสินให้คืนเงินคุณ ทีมงานจะโอนเงินคืนและแจ้งอีกครั้ง','The team reviewed the case and decided to refund you. We will transfer the refund and tell you again.'
+        th_s,en_s='ทีมงานตรวจแล้วและตัดสินให้คืนเงินผู้ซื้อ','The team reviewed the case and decided to refund the buyer.'
+    mail_buyer(con,oid,f'Collectra: decision on order #{oid} / ผลการตรวจออเดอร์ #{oid}',bi(f'ออเดอร์ #{oid}: {th_b}',f'Order #{oid}: {en_b}','#orders'),'dispute_done_buyer',f'{oid}:{sid}')
+    mail_store(con,sid,f'Collectra: decision on order #{oid} / ผลการตรวจออเดอร์ #{oid}',bi(f'ออเดอร์ #{oid}: {th_s}',f'Order #{oid}: {en_s}','#seller'),'dispute_done_seller',f'{oid}:{sid}')
+
+def ev_refunded(con,oid,sid):
+    mail_buyer(con,oid,f'Collectra: refund sent for order #{oid} / โอนเงินคืนออเดอร์ #{oid} แล้ว',
+        bi(f'ทีมงานโอนเงินคืนออเดอร์ #{oid} ให้คุณแล้ว',f'We have sent your refund for order #{oid}.','#orders'),'refunded',f'{oid}:{sid}')
+
+def ev_payout(con,pr,act):
+    if act=='paid':
+        mail_store(con,pr['store_id'],f'Collectra: payout {baht(pr["amount"])} sent / โอนเงิน {baht(pr["amount"])} แล้ว',
+            bi(f'เราโอนเงิน {baht(pr["amount"])} เข้าบัญชีที่คุณผูกไว้แล้ว',f'We transferred {baht(pr["amount"])} to your saved bank account.','#seller'),'payout',pr['id'])
+    else:
+        mail_store(con,pr['store_id'],f'Collectra: payout request not approved / คำขอถอนเงินไม่ผ่าน',
+            bi('คำขอถอนเงินของคุณไม่ผ่านการอนุมัติ เงินถูกคืนเข้ายอดถอนได้แล้ว หากมีข้อสงสัยติดต่อทีมงาน','Your payout request was not approved. The money is back in your available balance. Contact the team if you have questions.','#seller'),'payout',pr['id'])
+
+def state_get(con,k,default=''):
+    r=con.execute('SELECT v FROM automation_state WHERE k=?',(k,)).fetchone(); return r['v'] if r else default
+def state_set(con,k,v): con.execute('INSERT INTO automation_state(k,v,updated_at) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,updated_at=excluded.updated_at',(k,v,now_iso()))
+
+def flush_outbox(con,limit=15):
+    """Send queued emails. Without SMTP they are marked 'skipped' (not kept for later, so a mail server set up next month does not
+    suddenly send month-old news)."""
+    if not smtp_configured():
+        n=con.execute("UPDATE outbox SET status='skipped' WHERE status='pending'").rowcount; con.commit(); return {'sent':0,'skipped':n,'failed':0}
+    sent=failed=0
+    for r in con.execute("SELECT * FROM outbox WHERE status='pending' ORDER BY id LIMIT ?",(limit,)).fetchall():
+        try:
+            send_mail(r['to_addr'],r['subject'],r['body'])
+            con.execute("UPDATE outbox SET status='sent',sent_at=?,attempts=attempts+1 WHERE id=?",(now_iso(),r['id'])); sent+=1
+        except Exception as ex:
+            at=r['attempts']+1
+            con.execute("UPDATE outbox SET attempts=?,error=?,status=? WHERE id=?",(at,str(ex)[:200],'failed' if at>=3 else 'pending',r['id'])); failed+=1
+        con.commit()
+    return {'sent':sent,'skipped':0,'failed':failed}
+
+def sched_poll_charges(con):
+    """Ask the provider about every charge still waiting, so a buyer who paid and closed the page is still recorded (no need for webhooks)."""
+    cut=(datetime.now(timezone.utc)-timedelta(hours=36)).isoformat(timespec='seconds'); n=0
+    if not gateway.enabled(): return 0
+    for ch in con.execute("SELECT charge_id,order_id FROM gateway_charges WHERE status='pending' AND created_at>? ORDER BY created_at DESC LIMIT 40",(cut,)).fetchall():
+        with GW_LOCK:
+            cur=con.execute('SELECT * FROM gateway_charges WHERE charge_id=?',(ch['charge_id'],)).fetchone()
+            if not cur or cur['status']!='pending': continue
+            res=gateway.get_charge(ch['charge_id'])
+            if not res.get('ok'): continue
+            if res['paid']:
+                if gateway_mark_paid(con,ch['order_id'],res): n+=1
+                else: con.execute("UPDATE gateway_charges SET status='mismatch' WHERE charge_id=?",(ch['charge_id'],))
+            elif res['status'] in ('expired','failed','reversed') or gateway_expired(cur['expires_at']):
+                con.execute("UPDATE gateway_charges SET status=? WHERE charge_id=?",(res['status'] if res['status']!='pending' else 'expired',ch['charge_id']))
+            con.commit()
+    return n
+
+def sched_reminders(con):
+    n=0; now=datetime.now(timezone.utc)
+    if RELEASE_DAYS>2:
+        cut=(now-timedelta(days=RELEASE_DAYS-2)).isoformat(timespec='seconds')
+        for r in con.execute("SELECT op.order_id,op.store_id,op.amount FROM order_payments op JOIN orders o ON o.id=op.order_id WHERE op.escrow='held' AND o.shipped_at!='' AND o.shipped_at<?",(cut,)).fetchall():
+            if queue_mail(con,buyer_email(con,r['order_id']),f'Collectra: money for order #{r["order_id"]} is released in 2 days / เงินออเดอร์ #{r["order_id"]} จะถูกโอนให้ร้านใน 2 วัน',
+                bi(f'ถ้าคุณได้รับของครบและถูกต้องแล้ว ไม่ต้องทำอะไร ระบบจะโอนเงินให้ร้านเองใน 2 วัน หากมีปัญหา กรุณากด "แจ้งปัญหา" ในหน้าคำสั่งซื้อก่อนหน้านั้น',
+                   'If you received everything and it is right, you do not need to do anything; the money goes to the shop automatically in 2 days. If something is wrong, tap "Report a problem" on your orders page before then.','#orders'),'release_soon',f'{r["order_id"]}:{r["store_id"]}'): n+=1
+    cut=(now-timedelta(hours=SHIP_NUDGE_HOURS)).isoformat(timespec='seconds')
+    for r in con.execute("SELECT op.order_id,op.store_id FROM order_payments op JOIN orders o ON o.id=op.order_id WHERE op.escrow='held' AND o.shipped_at='' AND op.held_at!='' AND op.held_at<?",(cut,)).fetchall():
+        mail_store(con,r['store_id'],f'Collectra: please ship order #{r["order_id"]} / กรุณาจัดส่งออเดอร์ #{r["order_id"]}',
+            bi(f'ออเดอร์ #{r["order_id"]} จ่ายเงินมาเกิน 2 วันแล้ว แต่ยังไม่มีเลขพัสดุ กรุณาจัดส่งและใส่เลขพัสดุ การส่งช้าทำให้คะแนนความน่าเชื่อถือของร้านลดลง',
+               f'Order #{r["order_id"]} was paid over 2 days ago but has no tracking number yet. Please ship it and add the number. Late shipping lowers your trust score.','#seller'),'ship_nudge',f'{r["order_id"]}:{r["store_id"]}'); n+=1
+    return n
+
+def admin_attention(con):
+    """Everything that needs a human, with counts. Zero-count items are left out."""
+    now=datetime.now(timezone.utc); late=(now-timedelta(hours=LATE_SHIP_HOURS)).isoformat(timespec='seconds')
+    def c(sql,*a): return con.execute(sql,a).fetchone()[0]
+    items=[
+      ('mismatch','Payments that do not match an order (money received, check the provider dashboard)','เงินเข้าแต่ไม่ตรงออเดอร์ ต้องตรวจในหน้าผู้ให้บริการ',c("SELECT COUNT(*) FROM gateway_charges WHERE status='mismatch'"),'danger'),
+      ('disputes','Open disputes to decide','ข้อพิพาทที่รอตัดสิน',c("SELECT COUNT(*) FROM disputes WHERE status='open'"),'warn'),
+      ('refunds','Refunds to transfer to buyers','เงินที่ต้องโอนคืนผู้ซื้อ',c("SELECT COUNT(*) FROM order_payments WHERE escrow='refund_due'"),'warn'),
+      ('payouts','Seller payout requests waiting','คำขอถอนเงินของร้านที่รอโอน',c("SELECT COUNT(*) FROM payouts WHERE status='requested'"),'warn'),
+      ('slips','Slips that could not be confirmed automatically','สลิปที่ระบบยืนยันเองไม่ได้',c("SELECT COUNT(*) FROM orders WHERE payment_status IN ('slip_uploaded','partially_paid')"),'warn'),
+      ('sellers','Seller applications waiting for review','ใบสมัครร้านค้าที่รอตรวจ',c("SELECT COUNT(*) FROM sellers WHERE status='pending'"),'info'),
+      ('reports','Open reports','รายงานที่ยังไม่ปิด',c("SELECT COUNT(*) FROM reports WHERE status='open'"),'warn'),
+      ('tickets','Open support tickets','ตั๋วขอความช่วยเหลือที่ยังเปิด',c("SELECT COUNT(*) FROM support_tickets WHERE status='open'"),'info'),
+      ('late','Paid orders not shipped after %d hours'%LATE_SHIP_HOURS,'ออเดอร์ที่จ่ายแล้วแต่ยังไม่ส่งเกิน %d ชั่วโมง'%LATE_SHIP_HOURS,c("SELECT COUNT(*) FROM order_payments op JOIN orders o ON o.id=op.order_id WHERE op.escrow='held' AND o.shipped_at='' AND op.held_at!='' AND op.held_at<?",late),'info'),
+    ]
+    return [{'key':k,'en':en,'th':th,'count':n,'level':lv} for k,en,th,n,lv in items if n]
+
+def build_digest(con):
+    since=(datetime.now(timezone.utc)-timedelta(hours=24)).isoformat(timespec='seconds')
+    att=admin_attention(con)
+    paid=con.execute("SELECT COUNT(*) n,COALESCE(SUM(amount),0) a FROM order_payments WHERE method='gateway' AND paid_at>=?",(since,)).fetchone()
+    rel=con.execute("SELECT COALESCE(SUM(amount),0) a FROM seller_ledger WHERE kind='sale' AND created_at>=?",(since,)).fetchone()['a']
+    newd=con.execute("SELECT COUNT(*) FROM disputes WHERE created_at>=?",(since,)).fetchone()[0]
+    news=con.execute("SELECT COUNT(*) FROM sellers WHERE created_at>=?",(since,)).fetchone()[0]
+    if not att and not paid['n'] and not rel and not newd and not news: return None
+    lines=['Collectra daily summary / สรุปประจำวัน','',f'Last 24 hours / 24 ชั่วโมงที่ผ่านมา: paid shop-lines {paid["n"]} ({baht(paid["a"])}), released to sellers {baht(rel)}, new disputes {newd}, new seller applications {news}','']
+    if att:
+        lines.append('Needs a human / ต้องมีคนดู:')
+        lines+= [f'- {a["count"]} × {a["en"]} / {a["th"]}' for a in att]
+    else: lines.append('Nothing needs a human right now. / ตอนนี้ไม่มีอะไรต้องให้คนดู')
+    lines+=['',f'{site_url()}/#admin']
+    return '\n'.join(lines)
+
+def sched_digest(con):
+    now=datetime.now(BKK); today=now.strftime('%Y-%m-%d')
+    if now.hour<DIGEST_HOUR or state_get(con,'digest_date')==today: return False
+    to=os.getenv('ADMIN_NOTIFY_EMAIL','')
+    if not to: return False
+    body=build_digest(con); state_set(con,'digest_date',today)
+    if body: queue_mail(con,to,f'Collectra daily summary {today} / สรุปประจำวัน',body,'digest',today)
+    return bool(body)
+
+def scheduler_tick():
+    """One pass of every background job. Safe to run any time and as often as you like: each job only does work that is due."""
+    con=connect(); out={}
+    try:
+        for name,fn in (('release',run_auto_release),('charges',sched_poll_charges),('reminders',sched_reminders),('digest',sched_digest),('mail',flush_outbox)):
+            try: out[name]=fn(con); con.commit()
+            except Exception as ex:
+                traceback.print_exc(); out[name]='error: '+str(ex)[:120]; SCHED['last_error']=f'{name}: {str(ex)[:150]}'
+        SCHED['last_tick']=now_iso(); SCHED['ticks']+=1; SCHED['last_run']=out
+    finally: con.close()
+    return out
+
+def scheduler_loop():
+    time.sleep(5); every=max(10,int(os.getenv('COLLECTRA_SCHED_SECONDS','60') or 60))
+    while True:
+        try: scheduler_tick()
+        except Exception: traceback.print_exc()
+        time.sleep(every)
+
+def automation_status(con):
+    mail={r['status']:r['n'] for r in con.execute('SELECT status,COUNT(*) n FROM outbox GROUP BY status').fetchall()}
+    return {'scheduler':os.getenv('COLLECTRA_SCHEDULER','on').lower()!='off','last_tick':SCHED['last_tick'],'ticks':SCHED['ticks'],'last_error':SCHED['last_error'],
+            'smtp':smtp_configured(),'admin_email':bool(os.getenv('ADMIN_NOTIFY_EMAIL')),'mail':mail,'digest_hour':DIGEST_HOUR}
 
 def seller_balance(con,sid):
     avail=con.execute('SELECT COALESCE(SUM(amount),0) a FROM seller_ledger WHERE store_id=?',(sid,)).fetchone()['a']
@@ -655,13 +861,18 @@ class Handler(BaseHTTPRequestHandler):
                             ch=con.execute("SELECT * FROM gateway_charges WHERE order_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",(oid,)).fetchone()
                             if ch and ch['status']=='pending':
                                 res=gateway.get_charge(ch['charge_id'])
-                                if res.get('ok') and res['paid']: gateway_mark_paid(con,oid,res); ch=None; out['paid']=True
-                                elif res.get('ok') and res['status'] in ('expired','failed','reversed'):
-                                    con.execute("UPDATE gateway_charges SET status=? WHERE charge_id=?",(res['status'],ch['charge_id'])); ch=None
-                            if not out.get('paid') and (not ch or ch['status']!='pending'):
+                                if res.get('ok') and res['paid']:
+                                    if gateway_mark_paid(con,oid,res): out['paid']=True
+                                    else: con.execute("UPDATE gateway_charges SET status='mismatch' WHERE charge_id=?",(ch['charge_id'],))
+                                    ch=None
+                                elif res.get('ok') and (res['status'] in ('expired','failed','reversed') or gateway_expired(ch['expires_at'])):
+                                    con.execute("UPDATE gateway_charges SET status=? WHERE charge_id=?",(res['status'] if res['status']!='pending' else 'expired',ch['charge_id'])); ch=None
+                            if not out.get('paid') and con.execute("SELECT 1 FROM gateway_charges WHERE order_id=? AND status='mismatch'",(oid,)).fetchone():
+                                out['qr_error']='payment_needs_review'; ch=None
+                            elif not out.get('paid') and (not ch or ch['status']!='pending'):
                                 res=gateway.create_promptpay_charge(oid,round(o['total'],2))
                                 if res.get('ok'):
-                                    qr=gateway.fetch_qr_data_uri(res['qr_url'])
+                                    qr=res.get('qr_data') or (gateway.fetch_qr_data_uri(res['qr_url']) if res.get('qr_url') else '')
                                     con.execute('INSERT INTO gateway_charges(charge_id,order_id,amount,status,qr_data,expires_at,created_at) VALUES(?,?,?,?,?,?,?)',(res['charge_id'],oid,round(o['total'],2),'pending',qr,res['expires_at'],now_iso()))
                                     ch=con.execute('SELECT * FROM gateway_charges WHERE charge_id=?',(res['charge_id'],)).fetchone()
                                 else: out['qr_error']=res.get('error','')
@@ -760,7 +971,7 @@ class Handler(BaseHTTPRequestHandler):
                 owed=con.execute("SELECT COALESCE(SUM(amount),0) a FROM seller_ledger").fetchone()['a']
                 escrow={'on':gateway.enabled(),'mode':gateway.mode(),'held':round(held,2),'owed_to_sellers':round(owed,2),'release_days':RELEASE_DAYS,'fee_pct':FEE_PCT,'disputes':disputes,'payouts':payouts,'refunds':refunds}
                 con.commit()
-                return self.send_json({'escrow':escrow,'payments_review':pay_review,'auto_verify':slipverify.enabled(),'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
+                return self.send_json({'attention':admin_attention(con),'automation':automation_status(con),'escrow':escrow,'payments_review':pay_review,'auto_verify':slipverify.enabled(),'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
                     'chat_flags':[dict(r) for r in con.execute('''SELECT f.id,f.message_id,f.reason,f.created_at,m.text,m.name,m.author,m.channel,m.deleted,
                         (SELECT COUNT(*) FROM chat_flags f2 WHERE f2.message_id=f.message_id) n FROM chat_flags f JOIN chat_messages m ON m.id=f.message_id
                         WHERE f.status='open' ORDER BY f.id DESC LIMIT 50''').fetchall()]})
@@ -905,7 +1116,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not tn: return self.send_json({'error':'Enter the tracking number'},400)
                 if not con.execute('SELECT 1 FROM order_items oi JOIN products p ON p.id=oi.product_id WHERE oi.order_id=? AND p.store_id=?',(oid,st['id'])).fetchone():
                     return self.send_json({'error':'This store has no items in that order'},403)
-                con.execute("UPDATE orders SET tracking_number=?,status='Shipped',shipped_at=CASE WHEN shipped_at='' THEN ? ELSE shipped_at END WHERE id=?",(tn,now_iso(),oid)); con.commit()
+                first=not con.execute('SELECT shipped_at FROM orders WHERE id=?',(oid,)).fetchone()['shipped_at']
+                con.execute("UPDATE orders SET tracking_number=?,status='Shipped',shipped_at=CASE WHEN shipped_at='' THEN ? ELSE shipped_at END WHERE id=?",(tn,now_iso(),oid))
+                if first: ev_shipped(con,oid,tn)
+                con.commit()
                 return self.send_json({'ok':True})
             if path=='/api/seller/register':
                 fields,files=parse_multipart(self)
@@ -1387,11 +1601,12 @@ class Handler(BaseHTTPRequestHandler):
                 # A notice from the payment provider. Its content is never trusted: we fetch the charge from the provider ourselves.
                 try: d=self.read_json()
                 except Exception: d={}
-                cid=str(((d.get('data') or {}).get('id') if isinstance(d,dict) else '') or '')
+                cid=gateway.charge_id_from_webhook(d)
                 row=con.execute('SELECT * FROM gateway_charges WHERE charge_id=?',(cid,)).fetchone() if cid else None
                 if row and gateway.enabled():
                     res=gateway.get_charge(cid)
-                    if res.get('ok') and res['paid']: gateway_mark_paid(con,row['order_id'],res)
+                    if res.get('ok') and res['paid']:
+                        if not gateway_mark_paid(con,row['order_id'],res) and row['status']=='pending': con.execute("UPDATE gateway_charges SET status='mismatch' WHERE charge_id=?",(cid,))
                     elif res.get('ok') and res['status'] in ('expired','failed','reversed'): con.execute('UPDATE gateway_charges SET status=? WHERE charge_id=?',(res['status'],cid))
                     con.commit()
                 return self.send_json({'ok':True})
@@ -1421,6 +1636,7 @@ class Handler(BaseHTTPRequestHandler):
                 g=lines[0]
                 con.execute('INSERT OR IGNORE INTO disputes(order_id,store_id,reason,note,created_at) VALUES(?,?,?,?,?)',(oid,g['store_id'],reason,clean_text(d.get('note'),600,True),now_iso()))
                 con.execute("UPDATE order_payments SET escrow='disputed' WHERE order_id=? AND store_id=? AND escrow='held'",(oid,g['store_id']))
+                ev_dispute_open(con,oid,g['store_id'],reason)
                 con.commit(); return self.send_json({'ok':True})
             if path=='/api/seller/payout-account':
                 auth=self.seller_auth(con)
@@ -1449,9 +1665,13 @@ class Handler(BaseHTTPRequestHandler):
                 if avail<MIN_PAYOUT: return self.send_json({'error':'The minimum payout is %.0f baht'%MIN_PAYOUT},400)
                 if con.execute("SELECT 1 FROM payouts WHERE store_id=? AND status='requested'",(st['id'],)).fetchone(): return self.send_json({'error':'You already have a payout waiting for the team'},400)
                 now=now_iso()
-                con.execute('INSERT INTO payouts(store_id,amount,bank,account,account_name,created_at) VALUES(?,?,?,?,?,?)',(st['id'],avail,st['payout_bank'],st['payout_account'],st['payout_name'],now))
+                pcur=con.execute('INSERT INTO payouts(store_id,amount,bank,account,account_name,created_at) VALUES(?,?,?,?,?,?)',(st['id'],avail,st['payout_bank'],st['payout_account'],st['payout_name'],now))
+                mail_admin(con,f'Collectra: payout request {baht(avail)} from {st["name"]}',f'{st["name"]} asked for a payout of {baht(avail)}. Open Admin > Escrow > Seller payouts.','payout_req',pcur.lastrowid)
                 con.execute('INSERT INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(st['id'],0,'payout',-avail,'payout request',now))
                 con.commit(); return self.send_json({'ok':True,'amount':avail})
+            if path=='/api/admin/run-automation':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                return self.send_json({'ok':True,'ran':scheduler_tick()})
             if path=='/api/admin/dispute-decision':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
                 d=self.read_json(); dp=con.execute("SELECT * FROM disputes WHERE id=? AND status='open'",(int(d.get('id',0) or 0),)).fetchone()
@@ -1463,11 +1683,13 @@ class Handler(BaseHTTPRequestHandler):
                     if con.execute("UPDATE order_payments SET escrow='refund_due' WHERE order_id=? AND store_id=? AND escrow IN ('held','disputed')",(dp['order_id'],dp['store_id'])).rowcount==0: return self.send_json({'error':'Payment is not held any more'},409)
                 else: return self.send_json({'error':'Unknown outcome'},400)
                 con.execute("UPDATE disputes SET status='resolved',outcome=?,admin_note=?,resolved_at=? WHERE id=?",(out,clean_text(d.get('note'),300),now_iso(),dp['id']))
+                ev_dispute_done(con,dp,out)
                 con.commit(); return self.send_json({'ok':True})
             if path=='/api/admin/refund-done':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
                 d=self.read_json(); oid=int(d.get('order_id',0) or 0); sid=int(d.get('store_id',0) or 0)
                 if con.execute("UPDATE order_payments SET escrow='refunded',note=? WHERE order_id=? AND store_id=? AND escrow='refund_due'",(clean_text(d.get('ref'),120),oid,sid)).rowcount==0: return self.send_json({'error':'No refund waiting for this shop'},404)
+                ev_refunded(con,oid,sid)
                 con.commit(); return self.send_json({'ok':True})
             if path=='/api/admin/payout-decision':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
@@ -1477,6 +1699,7 @@ class Handler(BaseHTTPRequestHandler):
                 if act not in ('paid','rejected'): return self.send_json({'error':'Unknown decision'},400)
                 con.execute('UPDATE payouts SET status=?,ref=?,note=?,decided_at=? WHERE id=?',(act,clean_text(d.get('ref'),120),clean_text(d.get('note'),200),now_iso(),pr['id']))
                 if act=='rejected': con.execute('INSERT INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(pr['store_id'],0,'payout_back',pr['amount'],'payout rejected',now_iso()))
+                ev_payout(con,pr,act)
                 con.commit(); return self.send_json({'ok':True})
             if path=='/api/admin/payment-decision':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
@@ -1606,4 +1829,5 @@ if __name__=='__main__':
         print('  (COLLECTRA_ADMIN_KEY is not set, so a random key is made each start.')
         print('   Set COLLECTRA_ADMIN_KEY in .env or Render to keep one key permanently.)')
     print('Press Ctrl+C to stop.\n')
+    if os.getenv('COLLECTRA_SCHEDULER','on').lower()!='off': threading.Thread(target=scheduler_loop,daemon=True,name='collectra-scheduler').start()
     ThreadingHTTPServer((host,port),Handler).serve_forever()

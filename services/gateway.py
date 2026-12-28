@@ -1,80 +1,210 @@
 """Payment gateway adapter: Collectra receives the buyer's money through a licensed payment provider.
 
-Provider: Opn Payments (formerly Omise). A PromptPay "charge" returns a QR code; when the buyer pays, the provider marks
-the charge successful. We never trust a webhook body: after any notice we fetch the charge from the provider's API
-ourselves and read the real status and amount from there.
+Supported providers (pick ONE by setting its keys on Render; never put keys in chat or git):
 
-Environment (set on Render, never in chat or in git):
-  COLLECTRA_OPN_SECRET_KEY   secret key, starts with skey_test_ (test mode) or skey_ (live)
-  COLLECTRA_GATEWAY          set to "off" to switch it off even when a key exists
-  COLLECTRA_OPN_URL          test override of https://api.omise.co (tests only)
+  Opn Payments / Omise   COLLECTRA_OPN_SECRET_KEY        skey_test_... (test) or skey_... (live)
+  Beam Checkout          COLLECTRA_BEAM_API_KEY          (+ COLLECTRA_BEAM_MERCHANT_ID if the provider gave you one)
+                         COLLECTRA_BEAM_ENV=production   only when live; anything else uses the playground (test)
+  Xendit (Thailand)      COLLECTRA_XENDIT_SECRET_KEY     xnd_development_... (test) or xnd_production_... (live)
 
-Written from the provider's public API documentation and tested only against a local mock; the first run against the
+  COLLECTRA_GATEWAY=off          switch the gateway off even when a key exists
+  COLLECTRA_GATEWAY_PROVIDER     omise | beam | xendit   (only needed when keys for more than one are set)
+  COLLECTRA_OPN_URL / COLLECTRA_BEAM_URL / COLLECTRA_XENDIT_URL   base-URL overrides (used by tests only)
+
+A PromptPay "charge" returns a QR code; when the buyer pays, the provider marks the charge successful. We never trust a
+webhook body: after any notice we fetch the charge from the provider's API ourselves and read the real status there.
+
+Written from the providers' public API documentation and tested only against local mocks; the first run against each
 provider's test mode should be treated as the real integration test.
 """
 from __future__ import annotations
 import base64, json, os, urllib.parse, urllib.request, urllib.error
+from datetime import datetime, timedelta, timezone
 
 TIMEOUT = 25
+QR_MINUTES = 15
+try:
+    import segno
+except Exception:      # pragma: no cover
+    segno = None
 
 
-def _base() -> str: return (os.getenv('COLLECTRA_OPN_URL') or 'https://api.omise.co').rstrip('/')
-def _key() -> str: return (os.getenv('COLLECTRA_OPN_SECRET_KEY') or '').strip()
+def _env(name: str) -> str: return (os.getenv(name) or '').strip()
 
 
-def enabled() -> bool:
-    return (os.getenv('COLLECTRA_GATEWAY') or '').strip().lower() != 'off' and bool(_key())
+def provider() -> str:
+    """Which provider is configured ('' when none)."""
+    if _env('COLLECTRA_GATEWAY').lower() == 'off': return ''
+    have = [p for p, ok in (('omise', bool(_env('COLLECTRA_OPN_SECRET_KEY'))), ('beam', bool(_env('COLLECTRA_BEAM_API_KEY'))),
+                            ('xendit', bool(_env('COLLECTRA_XENDIT_SECRET_KEY')))) if ok]
+    if not have: return ''
+    want = _env('COLLECTRA_GATEWAY_PROVIDER').lower()
+    if want in have: return want
+    return have[0]
+
+
+def enabled() -> bool: return bool(provider())
 
 
 def mode() -> str:
-    k = _key()
-    return 'off' if not enabled() else ('test' if k.startswith('skey_test') else 'live')
+    p = provider()
+    if not p: return 'off'
+    if p == 'omise': return 'test' if _env('COLLECTRA_OPN_SECRET_KEY').startswith('skey_test') else 'live'
+    if p == 'xendit': return 'live' if _env('COLLECTRA_XENDIT_SECRET_KEY').startswith('xnd_production') else 'test'
+    return 'live' if _env('COLLECTRA_BEAM_ENV').lower() in ('production', 'live', 'prod') else 'test'
 
 
-def _call(method: str, path: str, form: dict | None = None):
-    data = urllib.parse.urlencode(form).encode() if form is not None else None
-    req = urllib.request.Request(_base() + path, data=data, method=method)
-    req.add_header('Authorization', 'Basic ' + base64.b64encode((_key() + ':').encode()).decode())
-    req.add_header('Accept', 'application/json')
-    if data is not None: req.add_header('Content-Type', 'application/x-www-form-urlencoded')
+def _http(method, url, headers, body=None):
+    req = urllib.request.Request(url, data=body, method=method)
+    for k, v in headers.items(): req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r: return r.status, json.loads(r.read().decode('utf-8', 'replace') or '{}')
     except urllib.error.HTTPError as e:
-        try: body = json.loads(e.read().decode('utf-8', 'replace') or '{}')
-        except Exception: body = {}
-        return e.code, body
+        try: b = json.loads(e.read().decode('utf-8', 'replace') or '{}')
+        except Exception: b = {}
+        return e.code, b
     except Exception as e:
         return 0, {'message': str(e)[:200]}
 
 
-def _norm(c: dict) -> dict:
+def _basic(user: str, pw: str = '') -> str: return 'Basic ' + base64.b64encode(f'{user}:{pw}'.encode()).decode()
+def _err(st, body) -> str:
+    if isinstance(body, dict):
+        for k in ('message', 'error_description', 'error', 'detail', 'errorMessage', 'error_code'):
+            v = body.get(k)
+            if isinstance(v, str) and v: return v[:200]
+    return f'http_{st}'
+
+
+def _expiry_iso(minutes=QR_MINUTES) -> str:
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _qr_from_string(s: str) -> str:
+    if not s or not segno: return ''
+    return segno.make(s, error='m').svg_data_uri(scale=6, border=2)
+
+
+# ---------------------------------------------------------------- Opn / Omise
+def _omise(method, path, form=None):
+    base = (_env('COLLECTRA_OPN_URL') or 'https://api.omise.co').rstrip('/')
+    data = urllib.parse.urlencode(form).encode() if form is not None else None
+    h = {'Authorization': _basic(_env('COLLECTRA_OPN_SECRET_KEY')), 'Accept': 'application/json'}
+    if data is not None: h['Content-Type'] = 'application/x-www-form-urlencoded'
+    return _http(method, base + path, h, data)
+
+
+def _omise_norm(c):
     img = (((c.get('source') or {}).get('scannable_code') or {}).get('image') or {})
     return {'charge_id': c.get('id', ''), 'status': c.get('status', ''), 'paid': bool(c.get('paid')) or c.get('status') == 'successful',
             'amount': round((c.get('amount') or 0) / 100.0, 2), 'currency': (c.get('currency') or '').lower(),
-            'expires_at': c.get('expires_at') or '', 'qr_url': img.get('download_uri') or '',
+            'expires_at': c.get('expires_at') or '', 'qr_url': img.get('download_uri') or '', 'qr_data': '',
             'order_id': str((c.get('metadata') or {}).get('order_id', ''))}
 
 
+# ---------------------------------------------------------------- Beam Checkout
+def _beam(method, path, payload=None):
+    base = (_env('COLLECTRA_BEAM_URL') or ('https://api.beamcheckout.com' if mode() == 'live' else 'https://playground.api.beamcheckout.com')).rstrip('/')
+    mid, key = _env('COLLECTRA_BEAM_MERCHANT_ID'), _env('COLLECTRA_BEAM_API_KEY')
+    h = {'Authorization': _basic(mid, key) if mid else _basic(key), 'Accept': 'application/json', 'Content-Type': 'application/json'}
+    return _http(method, base + path, h, json.dumps(payload).encode() if payload is not None else None)
+
+
+def _beam_norm(c):
+    st = str(c.get('status') or '').upper()
+    status = {'SUCCEEDED': 'successful', 'FAILED': 'failed', 'PENDING': 'pending'}.get(st, st.lower() or 'pending')
+    img = c.get('encodedImage') or {}
+    b64 = img.get('imageBase64Encoded') or ''
+    if b64 and not b64.startswith('data:'):
+        b64 = 'data:image/png;base64,' + b64
+    amt = c.get('amount')
+    return {'charge_id': c.get('chargeId') or c.get('id') or '', 'status': status, 'paid': status == 'successful',
+            'amount': (round(float(amt) / 100.0, 2) if isinstance(amt, (int, float)) else None),
+            'currency': (str(c.get('currency')).lower() if c.get('currency') else None),
+            'expires_at': img.get('expiry') or '', 'qr_url': '', 'qr_data': b64 or _qr_from_string(img.get('rawData') or ''),
+            'order_id': str(c.get('referenceId') or '').replace('collectra-order-', '').split('-')[0]}
+
+
+# ---------------------------------------------------------------- Xendit
+XENDIT_VERSION = '2024-11-11'
+
+
+def _xendit(method, path, payload=None):
+    base = (_env('COLLECTRA_XENDIT_URL') or 'https://api.xendit.co').rstrip('/')
+    h = {'Authorization': _basic(_env('COLLECTRA_XENDIT_SECRET_KEY')), 'Accept': 'application/json',
+         'Content-Type': 'application/json', 'api-version': XENDIT_VERSION}
+    return _http(method, base + path, h, json.dumps(payload).encode() if payload is not None else None)
+
+
+def _xendit_norm(c):
+    st = str(c.get('status') or '').upper()
+    status = {'SUCCEEDED': 'successful', 'EXPIRED': 'expired', 'FAILED': 'failed', 'CANCELED': 'failed'}.get(st, 'pending')
+    qr = ''
+    for a in c.get('actions') or []:
+        if isinstance(a, dict) and str(a.get('descriptor', '')).upper() == 'QR_STRING': qr = a.get('value') or ''
+    ref = str(c.get('reference_id') or '')
+    amt = c.get('request_amount')
+    return {'charge_id': c.get('payment_request_id') or c.get('id') or '', 'status': status, 'paid': status == 'successful',
+            'amount': (round(float(amt), 2) if isinstance(amt, (int, float)) else None),
+            'currency': (str(c.get('currency')).lower() if c.get('currency') else None),
+            'expires_at': str((c.get('channel_properties') or {}).get('expires_at') or ''), 'qr_url': '', 'qr_data': _qr_from_string(qr),
+            'order_id': ref.replace('collectra-order-', '').split('-')[0] if ref.startswith('collectra-order-') else ''}
+
+
+# ---------------------------------------------------------------- public API used by server.py
 def create_promptpay_charge(order_id: int, amount_thb: float) -> dict:
     """Ask the provider for a PromptPay QR for this amount. Returns {'ok':True,...normalised charge} or {'ok':False,'error':...}."""
-    if not enabled(): return {'ok': False, 'error': 'gateway_off'}
-    satang = int(round(float(amount_thb) * 100))
-    if satang < 2000: return {'ok': False, 'error': 'amount_too_small'}    # providers set a minimum charge; keep a safe floor
-    st, body = _call('POST', '/charges', {'amount': satang, 'currency': 'thb', 'source[type]': 'promptpay',
-                                          'description': f'Collectra order #{order_id}', 'metadata[order_id]': str(order_id)})
-    if st != 200 or body.get('object') == 'error':
-        return {'ok': False, 'error': (body.get('message') or f'http_{st}')[:200]}
-    out = _norm(body); out['ok'] = True
+    p = provider()
+    if not p: return {'ok': False, 'error': 'gateway_off'}
+    amount = round(float(amount_thb), 2)
+    if amount < 20: return {'ok': False, 'error': 'amount_too_small'}      # keep a safe floor above every provider's minimum
+    expires = _expiry_iso()
+    if p == 'omise':
+        st, body = _omise('POST', '/charges', {'amount': int(round(amount * 100)), 'currency': 'thb', 'source[type]': 'promptpay',
+                                               'description': f'Collectra order #{order_id}', 'metadata[order_id]': str(order_id)})
+        if st != 200 or body.get('object') == 'error': return {'ok': False, 'error': _err(st, body)}
+        out = _omise_norm(body)
+    elif p == 'beam':
+        st, body = _beam('POST', '/api/v1/charges', {
+            'amount': int(round(amount * 100)), 'currency': 'THB', 'referenceId': f'collectra-order-{order_id}-{int(datetime.now().timestamp())}',
+            'paymentMethod': {'paymentMethodType': 'QR_PROMPT_PAY', 'qrPromptPay': {'expiryTime': expires}}})
+        if st not in (200, 201) or not (body.get('chargeId') or body.get('id')): return {'ok': False, 'error': _err(st, body)}
+        out = _beam_norm(body)
+        if not out['expires_at']: out['expires_at'] = expires
+        out['order_id'] = str(order_id)
+    else:
+        st, body = _xendit('POST', '/v3/payment_requests', {
+            'reference_id': f'collectra-order-{order_id}-{int(datetime.now().timestamp())}', 'type': 'PAY', 'country': 'TH', 'currency': 'THB',
+            'request_amount': amount, 'capture_method': 'AUTOMATIC', 'channel_code': 'QRPROMPTPAY',
+            'channel_properties': {'expires_at': expires, 'qr_string_type': 'DYNAMIC'}, 'description': f'Collectra order #{order_id}'})
+        if st not in (200, 201) or not (body.get('payment_request_id') or body.get('id')): return {'ok': False, 'error': _err(st, body)}
+        out = _xendit_norm(body)
+        if not out['expires_at']: out['expires_at'] = expires
+        out['order_id'] = str(order_id)
+    if not out.get('charge_id'): return {'ok': False, 'error': 'no_charge_id'}
+    out['ok'] = True
     return out
 
 
 def get_charge(charge_id: str) -> dict:
-    if not enabled(): return {'ok': False, 'error': 'gateway_off'}
+    p = provider()
+    if not p: return {'ok': False, 'error': 'gateway_off'}
     if not charge_id or not all(ch.isalnum() or ch in '_-' for ch in charge_id): return {'ok': False, 'error': 'bad_id'}
-    st, body = _call('GET', '/charges/' + charge_id)
-    if st != 200 or body.get('object') == 'error':
-        return {'ok': False, 'error': (body.get('message') or f'http_{st}')[:200]}
-    out = _norm(body); out['ok'] = True
+    if p == 'omise':
+        st, body = _omise('GET', '/charges/' + charge_id)
+        if st != 200 or body.get('object') == 'error': return {'ok': False, 'error': _err(st, body)}
+        out = _omise_norm(body)
+    elif p == 'beam':
+        st, body = _beam('GET', '/api/v1/charges/' + charge_id)
+        if st != 200: return {'ok': False, 'error': _err(st, body)}
+        body.setdefault('chargeId', charge_id)
+        out = _beam_norm(body)
+    else:
+        st, body = _xendit('GET', '/v3/payment_requests/' + charge_id)
+        if st != 200: return {'ok': False, 'error': _err(st, body)}
+        body.setdefault('payment_request_id', charge_id)
+        out = _xendit_norm(body)
+    out['ok'] = True
     return out
 
 
@@ -90,3 +220,16 @@ def fetch_qr_data_uri(url: str) -> str:
     if mime not in ('image/png', 'image/svg+xml', 'image/jpeg'):
         mime = 'image/svg+xml' if blob.lstrip()[:5] in (b'<?xml', b'<svg ') else 'image/png'
     return f'data:{mime};base64,' + base64.b64encode(blob).decode()
+
+
+def charge_id_from_webhook(d) -> str:
+    """Providers name the charge id differently; pull out whatever looks like one. The id is only used as a lookup key
+    for a charge we created ourselves, after which we fetch its real state from the provider."""
+    if not isinstance(d, dict): return ''
+    data = d.get('data') if isinstance(d.get('data'), dict) else {}
+    for src in (data, d):
+        for k in ('id', 'chargeId', 'charge_id', 'payment_request_id', 'paymentRequestId'):
+            v = src.get(k)
+            if isinstance(v, str) and v: return v
+    inner = data.get('charge') if isinstance(data.get('charge'), dict) else {}
+    return str(inner.get('id') or inner.get('chargeId') or '')

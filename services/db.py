@@ -18,7 +18,7 @@ def connect():
     DATA_DIR.mkdir(exist_ok=True)
     UPLOADS.mkdir(exist_ok=True)
     REFERENCES.mkdir(exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=15)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA foreign_keys = ON')
     return con
@@ -403,6 +403,17 @@ def init_db():
         admin_note TEXT DEFAULT '',
         created_at TEXT NOT NULL, resolved_at TEXT DEFAULT '',
         UNIQUE(order_id, store_id)
+    );
+    CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_addr TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+        kind TEXT NOT NULL, ref TEXT NOT NULL,
+        status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, error TEXT DEFAULT '',
+        created_at TEXT NOT NULL, sent_at TEXT DEFAULT '',
+        UNIQUE(kind, ref, to_addr)
+    );
+    CREATE TABLE IF NOT EXISTS automation_state (
+        k TEXT PRIMARY KEY, v TEXT DEFAULT '', updated_at TEXT DEFAULT ''
     );
     ''')
     for col in ('nickname', 'bio', 'avatar_url', 'fav_groups'):

@@ -98,7 +98,7 @@ async function saveShopCfg(e){
 
 /* ================= PromptPay payment page ================= */
 async function loadPay(id){try{state._pay=await api('/api/order-pay?order_id='+encodeURIComponent(id),{quiet:true});state._payId=id}catch(e){state._pay={failed:true,error:e.message};state._payId=id}render()}
-const PAY_CSS=`<style>.qr-card{max-width:380px;margin:0 auto 16px;background:#fff;border:1px solid #dce8ff;border-radius:28px;padding:26px 22px 22px;text-align:center;box-shadow:var(--shadow)}.qr-mark{width:56px;height:56px;border-radius:50%;margin:0 auto 14px;display:grid;place-items:center;background:var(--blue);color:var(--yellow);font-weight:900;font-size:28px}.qr-card h2{margin:0 0 4px;font-size:22px}.qr-card .qr-sub{color:var(--muted);font-size:14px;line-height:1.5;margin:0 0 14px}.qr-img{display:block;width:min(300px,100%);height:auto;margin:0 auto;border-radius:12px;background:#fff}.qr-amount{font-size:34px;font-weight:900;margin:14px 0 2px}.qr-label{color:var(--muted);font-size:13px;margin-top:10px}.qr-id{font-size:20px;font-weight:800;letter-spacing:.5px;margin:2px 0}.qr-shop{font-weight:800;margin-top:6px}.qr-hint{font-size:12.5px;color:var(--muted);margin-top:12px;line-height:1.5}.qr-save{margin-top:12px}.qr-paid{background:#e9fff4;color:#15734f;border-radius:14px;padding:12px;font-weight:800;margin-top:10px}</style>`;
+const PAY_CSS=`<style>.qr-card{max-width:380px;margin:0 auto 16px;background:#fff;border:1px solid #dce8ff;border-radius:28px;padding:26px 22px 22px;text-align:center;box-shadow:var(--shadow)}.qr-mark{width:56px;height:56px;border-radius:50%;margin:0 auto 14px;display:grid;place-items:center;background:var(--blue);color:var(--yellow);font-weight:900;font-size:28px}.qr-card h2{margin:0 0 4px;font-size:22px}.qr-card .qr-sub{color:var(--muted);font-size:14px;line-height:1.5;margin:0 0 14px}.qr-img{display:block;width:min(300px,100%);height:auto;aspect-ratio:1/1;object-fit:contain;margin:0 auto;border-radius:12px;background:#fff}.qr-amount{font-size:34px;font-weight:900;margin:14px 0 2px}.qr-label{color:var(--muted);font-size:13px;margin-top:10px}.qr-id{font-size:20px;font-weight:800;letter-spacing:.5px;margin:2px 0}.qr-shop{font-weight:800;margin-top:6px}.qr-hint{font-size:12.5px;color:var(--muted);margin-top:12px;line-height:1.5}.qr-save{margin-top:12px}.qr-paid{background:#e9fff4;color:#15734f;border-radius:14px;padding:12px;font-weight:800;margin-top:10px}</style>`;
 const payMoney=n=>Number(n).toLocaleString(undefined,{minimumFractionDigits:2});
 function payCard(g){
   const head=`<div class="qr-mark" aria-hidden="true">C</div>`;
@@ -117,10 +117,128 @@ function saveQrImage(btn){
     c.toBlob(b=>{if(!b){toast(L('Could not save the image','บันทึกรูปไม่สำเร็จ'));return}const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=btn.dataset.name+'.png';document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)},'image/png')};
   img.onerror=()=>toast(L('Could not save the image','บันทึกรูปไม่สำเร็จ'));img.src=btn.dataset.src;
 }
+/* ================= escrow: pay Collectra, Collectra releases to the shop ================= */
+document.head.insertAdjacentHTML('beforeend',`<style>.btn[disabled]{opacity:.45;cursor:not-allowed}.esc-box{margin-top:10px;padding:12px 14px;border-radius:14px;background:#fff;border:1px solid #dce8ff;color:var(--ink);font-size:14px;line-height:1.55}.esc-box .toolbar{margin-top:10px}.esc-line+.esc-line{margin-top:6px}.esc-ov{position:fixed;inset:0;z-index:90;background:rgba(40,30,28,.5);display:grid;place-items:center;padding:16px}.esc-modal{background:#fff;border-radius:22px;padding:22px;max-width:420px;width:100%;box-shadow:var(--shadow)}.esc-modal h2{margin:0 0 10px}.esc-sh{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #eef3fc;font-size:14px;text-align:left}.esc-test{background:#fff5c9;color:#765b00;border-radius:12px;padding:8px 12px;font-size:13px;margin-bottom:12px}.esc-bal{font-size:26px;font-weight:900}.esc-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0}.esc-tile{background:#f3f8ff;border-radius:14px;padding:12px}</style>`);
+const PAYPOLL={t:0};
+function gwBreakdown(groups){return `<div style="margin-top:10px">${groups.map(g=>`<div class="esc-sh"><span>${esc(g.store_name)}</span><strong>฿${payMoney(g.amount)}</strong></div>`).join('')}</div>`}
+function gwPayPage(p){
+  const back=`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button>`;
+  const head=`<div class="section-head"><div><h1 class="screen-title">${L('Pay for order','ชำระเงินออเดอร์')} #${p.order_id}</h1></div></div>`;
+  const test=p.gateway_mode==='test'?`<div class="esc-test">${L('Test mode: no real money moves.','โหมดทดสอบ: ไม่มีการตัดเงินจริง')}</div>`:'';
+  const mark='<div class="qr-mark" aria-hidden="true">C</div>';
+  if(p.paid)return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card"><div class="qr-mark" aria-hidden="true">✓</div><h2>${L('Payment received','ได้รับชำระเงินแล้ว')}</h2><div class="qr-amount">฿${payMoney(p.total)}</div><p class="qr-sub">${L('Collectra holds your money safely. We pass it to the shop only after you confirm that you received your cards.','Collectra พักเงินของคุณไว้อย่างปลอดภัย และจะโอนให้ร้านหลังจากคุณกดยืนยันว่าได้รับการ์ดแล้วเท่านั้น')}</p>${gwBreakdown(p.groups)}<button class="btn btn-blue" style="margin-top:14px" onclick="setPage('orders')">${L('View my orders','ดูคำสั่งซื้อของฉัน')}</button></section>`);
+  if(!p.qr)return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card">${mark}<div class="notice warn" style="text-align:left">${L('We could not create the QR code right now. Please try again in a moment.','ยังสร้าง QR ไม่ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง')}${p.qr_error?`<div class="sub" style="margin-top:6px">${esc(p.qr_error)}</div>`:''}</div><button class="btn btn-blue" style="margin-top:12px" onclick="state._pay=null;render()">${L('Try again','ลองอีกครั้ง')}</button></section>`);
+  return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card">${mark}<h2>${L('Scan QR to pay Collectra','สแกน QR เพื่อชำระเงินให้ Collectra')}</h2><p class="qr-sub">${L('Use any Thai banking app. The amount is filled in. Collectra holds the money until you receive your cards.','ใช้แอปธนาคารใดก็ได้ ยอดเงินใส่ให้แล้ว Collectra จะพักเงินไว้จนกว่าคุณจะได้รับการ์ด')}</p><img class="qr-img" src="${p.qr}" alt="PromptPay QR"><div class="qr-amount">฿${payMoney(p.total)}</div>${gwBreakdown(p.groups)}<div class="qr-hint" style="margin-top:14px">⏳ ${L('Keep this page open. We detect your payment automatically, no slip needed.','เปิดหน้านี้ค้างไว้ ระบบจะตรวจพบการชำระเงินอัตโนมัติ ไม่ต้องส่งสลิป')}</div><button class="btn btn-outline qr-save" onclick="saveQrImage(this)" data-src="${p.qr}" data-name="collectra-order-${p.order_id}">${L('Save QR as image','บันทึก QR เป็นรูป')}</button></section>`);
+}
+async function payPoll(){
+  const id=state._payId;
+  if(!/^pay\//.test(state.page)||!id||!state._pay||state._pay.paid){clearInterval(PAYPOLL.t);PAYPOLL.t=0;return}
+  try{const r=await api('/api/order-pay?order_id='+encodeURIComponent(id),{quiet:true});if(r.paid||r.qr!==state._pay.qr){state._pay=r;if(/^pay\//.test(state.page))render()}}catch(e){}
+}
+function escrowHtml(o){
+  const es=o.escrow||[];if(!es.some(g=>g.escrow))return '';
+  const by=k=>es.filter(g=>g.escrow===k),names=a=>a.map(g=>esc(g.store_name)).join(', ');
+  const held=by('held'),dis=by('disputed'),rel=by('released'),due=by('refund_due'),ref=by('refunded'),L2=[];
+  const d=o.release_at?new Date(o.release_at).toLocaleDateString(state.lang==='th'?'th-TH':'en-GB',{day:'numeric',month:'short'}):'';
+  if(held.length){
+    L2.push(L('Your payment is held safely by Collectra. We pass it to the shop only after you confirm that you received your cards','เงินของคุณพักไว้ที่ Collectra อย่างปลอดภัย จะโอนให้ร้านหลังคุณกดยืนยันว่าได้รับการ์ดแล้วเท่านั้น')+(d?L(' (or automatically on '+d+' if you report no problem).',' (หรือโอนให้อัตโนมัติวันที่ '+d+' หากไม่มีการแจ้งปัญหา)'):'.'));
+    if(!o.tracking_number)L2.push(L('The seller has not shipped yet.','ร้านยังไม่ได้จัดส่ง'));
+  }
+  if(dis.length)L2.push(L('We are reviewing the problem you reported ('+names(dis)+'). The money stays held until the team decides.','ทีมงานกำลังตรวจสอบปัญหาที่คุณแจ้ง ('+names(dis)+') เงินยังพักไว้จนกว่าจะตัดสิน'));
+  if(due.length)L2.push(L('The team decided in your favour ('+names(due)+'). We will contact you to refund the money.','ทีมงานตัดสินให้คืนเงินคุณ ('+names(due)+') ทีมงานจะติดต่อกลับเพื่อคืนเงิน'));
+  if(ref.length)L2.push(L('Refunded ('+names(ref)+').','คืนเงินแล้ว ('+names(ref)+')'));
+  if(rel.length&&!held.length&&!dis.length)L2.push(L('Payment passed to the shop. Thank you!','โอนเงินให้ร้านแล้ว ขอบคุณที่ใช้บริการ'));
+  const btns=held.length?`<div class="toolbar">${o.tracking_number?`<button class="btn btn-blue" onclick="confirmReceived(${o.id})">${L('I received my cards','ได้รับการ์ดแล้ว')}</button>`:''}<button class="btn btn-outline" onclick="openDispute(${o.id})">${L('Report a problem','แจ้งปัญหา')}</button></div>`:'';
+  return `<div class="esc-box">${L2.map(x=>`<div class="esc-line">${x}</div>`).join('')}${btns}</div>`;
+}
+async function confirmReceived(id){
+  if(!confirm(L('Confirm that you received your cards and they match your order? The money goes to the shop right away and cannot be taken back.','ยืนยันว่าได้รับการ์ดครบและตรงตามที่สั่ง? เมื่อยืนยันแล้วเงินจะโอนให้ร้านทันทีและขอคืนไม่ได้')))return;
+  try{await post('/api/order-received',{order_id:id},ME_HDR());toast(L('Thank you! Payment passed to the shop.','ขอบคุณครับ โอนเงินให้ร้านแล้ว'));orders()}catch(e){toast(e.message)}
+}
+function openDispute(id){
+  const o=(state._orders||[]).find(x=>x.id===id);if(!o)return;
+  const held=(o.escrow||[]).filter(g=>g.escrow==='held');
+  const ov=document.createElement('div');ov.className='esc-ov';ov.id='escOv';
+  ov.innerHTML=`<form class="esc-modal form-grid" onsubmit="submitDispute(event,${id})"><h2>${L('Report a problem','แจ้งปัญหา')}</h2><p class="sub" style="margin:0">${L('We will hold the money and the team will review. Please be honest: false reports can limit your account.','เราจะพักเงินไว้และทีมงานจะตรวจสอบ กรุณาแจ้งตามจริง การแจ้งเท็จอาจถูกจำกัดสิทธิ์บัญชี')}</p>
+  ${held.length>1?`<div class="field"><label>${L('Which shop?','ปัญหาเกี่ยวกับร้านไหน?')}</label><select name="store_id">${held.map(g=>`<option value="${g.store_id}">${esc(g.store_name)}</option>`).join('')}</select></div>`:`<input type="hidden" name="store_id" value="${held[0]?held[0].store_id:0}">`}
+  <div class="field"><label>${L('What happened?','เกิดอะไรขึ้น?')}</label><select name="reason"><option value="fake">${L('The card looks fake','การ์ดดูเหมือนของปลอม')}</option><option value="not_as_described">${L('Not as described','ไม่ตรงตามที่ลงขาย')}</option><option value="not_received">${L('I have not received it','ยังไม่ได้รับของ')}</option><option value="other">${L('Something else','อื่นๆ')}</option></select></div>
+  <div class="field"><label>${L('Details','รายละเอียด')}</label><textarea name="note" maxlength="600" placeholder="${L('Tell us what you see','บอกสิ่งที่คุณพบ')}"></textarea></div><div id="escErr"></div>
+  <div class="toolbar"><button class="btn btn-blue">${L('Send report','ส่งรายงาน')}</button><button type="button" class="btn btn-outline" onclick="document.getElementById('escOv').remove()">${L('Cancel','ยกเลิก')}</button></div></form>`;
+  document.body.appendChild(ov);
+}
+async function submitDispute(e,id){
+  e.preventDefault();const f=e.target,body={order_id:id,store_id:+f.store_id.value,reason:f.reason.value,note:f.note.value};
+  try{await post('/api/order-dispute',body,ME_HDR());document.getElementById('escOv').remove();toast(L('Report sent. The money is on hold.','ส่งรายงานแล้ว เงินถูกพักไว้'));orders()}catch(err){msgBox('escErr',err.message)}
+}
+/* seller: balance and payouts */
+async function loadBalance(){
+  if(state._balBusy)return;state._balBusy=true;
+  try{state._bal=await api('/api/seller/balance',{headers:sellerHeaders(),quiet:true});state._balAt=Date.now()}catch(e){state._bal={failed:true,error:e.message};state._balAt=Date.now()}
+  finally{state._balBusy=false}
+  if(state.page==='seller-dashboard')render()
+}
+const BANK_NAMES={KBANK:'KBank (กสิกรไทย)',SCB:'SCB (ไทยพาณิชย์)',KTB:'Krungthai (กรุงไทย)',BBL:'Bangkok Bank (กรุงเทพ)',BAY:'Krungsri (กรุงศรี)',TTB:'ttb (ทหารไทยธนชาต)',GSB:'GSB (ออมสิน)',CIMB:'CIMB Thai',UOB:'UOB',KKP:'KKP',LH:'LH Bank',BAAC:'BAAC (ธ.ก.ส.)',GHB:'GHB (อาคารสงเคราะห์)',ICBC:'ICBC Thai',TISCO:'TISCO',OTHER:'Other / อื่นๆ'};
+function sellerBalancePanel(){
+  const b=state._bal;
+  if(!b||Date.now()-(state._balAt||0)>30000){if(!state._balBusy)loadBalance()}
+  const title=`<h2>${L('Earnings and payouts','รายได้และการรับเงิน')}</h2>`;
+  if(!b)return `<section class="panel" style="margin-top:14px">${title}<p class="sub">${L('Loading…','กำลังโหลด…')}</p></section>`;
+  if(b.failed)return `<section class="panel" style="margin-top:14px">${title}<div class="notice bad">${esc(b.error||'')}</div></section>`;
+  const a=b.account,m=n=>'฿'+Number(n).toLocaleString(undefined,{minimumFractionDigits:2});
+  const pst={requested:L('Waiting for the team','รอทีมงานโอน'),paid:L('Paid','โอนแล้ว'),rejected:L('Rejected','ถูกปฏิเสธ')};
+  return `<section class="panel" style="margin-top:14px">${title}<p class="sub">${L('Buyers pay Collectra. Money moves to "Available" when the buyer confirms receipt, or '+b.release_days+' days after you add tracking if there is no problem.','ผู้ซื้อจ่ายเงินให้ Collectra เงินจะเข้า "พร้อมถอน" เมื่อผู้ซื้อกดรับของ หรือ '+b.release_days+' วันหลังคุณใส่เลขพัสดุหากไม่มีปัญหา')}${b.fee_pct?` ${L('Collectra fee: '+b.fee_pct+'%.','ค่าธรรมเนียม Collectra '+b.fee_pct+'%')}`:''}</p>
+  <div class="esc-grid"><div class="esc-tile"><div class="sub">${L('Available','พร้อมถอน')}</div><div class="esc-bal">${m(b.available)}</div></div><div class="esc-tile"><div class="sub">${L('Held for open orders','พักไว้รอผู้ซื้อยืนยัน')}</div><div class="esc-bal">${m(b.pending)}</div></div></div>
+  <div class="toolbar"><button class="btn btn-blue" ${b.available>=b.min_payout&&a.set?'':'disabled'} onclick="requestPayout()">${L('Request payout','ขอถอนเงิน')}</button></div>
+  ${a.set?'':`<div class="notice warn" style="margin-top:10px">${L('Add your bank account below before requesting a payout.','เพิ่มบัญชีธนาคารด้านล่างก่อนขอถอนเงิน')}</div>`}
+  ${a.set&&b.available<b.min_payout?`<div class="sub" style="margin-top:8px">${L('Minimum payout is ฿'+b.min_payout+'.','ถอนขั้นต่ำ ฿'+b.min_payout)}</div>`:''}
+  <h3 style="margin-top:18px">${L('Bank account for payouts','บัญชีธนาคารสำหรับรับเงิน')}</h3>
+  ${a.set?`<div class="sub">${esc(BANK_NAMES[a.bank]||a.bank)} · ${esc(a.account)} · ${esc(a.name)}</div>`:''}
+  <form class="form-grid" style="margin-top:8px" onsubmit="savePayoutAccount(event)">
+    <div class="field"><label>${L('Bank','ธนาคาร')}</label><select name="bank">${Object.keys(BANK_NAMES).map(k=>`<option value="${k}" ${a.bank===k?'selected':''}>${esc(BANK_NAMES[k])}</option>`).join('')}</select></div>
+    <div class="field"><label>${L('Account number','เลขบัญชี')}</label><input name="account" inputmode="numeric" autocomplete="off" placeholder="${a.set?esc(a.account):''}"></div>
+    <div class="field"><label>${L('Account holder name','ชื่อบัญชี')}</label><input name="account_name" autocomplete="off" value="${esc(a.name||'')}"><span class="sub">${L('Must match the shop owner name. Payouts to other names are rejected.','ต้องตรงกับชื่อเจ้าของร้าน โอนให้บัญชีชื่ออื่นจะถูกปฏิเสธ')}</span></div>
+    <div class="field"><label>${L('Your Collectra password','รหัสผ่าน Collectra ของคุณ')}</label><input type="password" name="password" autocomplete="current-password"></div><div id="payAcctErr"></div>
+    <button class="btn btn-outline">${L('Save bank account','บันทึกบัญชี')}</button></form>
+  ${b.payouts.length?`<h3 style="margin-top:18px">${L('Payout history','ประวัติการถอน')}</h3>${b.payouts.map(p=>`<div class="order-row"><div class="grow">${new Date(p.created_at).toLocaleDateString()} · ${pst[p.status]||esc(p.status)}${p.ref?` · ${esc(p.ref)}`:''}</div><strong>${m(p.amount)}</strong></div>`).join('')}`:''}</section>`;
+}
+async function savePayoutAccount(e){
+  e.preventDefault();const f=e.target,body={bank:f.bank.value,account:f.account.value,account_name:f.account_name.value,password:f.password.value};
+  try{await post('/api/seller/payout-account',body,sellerHeaders());toast(L('Bank account saved','บันทึกบัญชีแล้ว'));state._bal=null;loadBalance()}catch(err){msgBox('payAcctErr',err.message)}
+}
+async function requestPayout(){
+  if(!confirm(L('Request a payout of your whole available balance?','ขอถอนเงินทั้งหมดที่พร้อมถอนใช่ไหม?')))return;
+  try{const r=await post('/api/seller/payout-request',{},sellerHeaders());toast(L('Payout requested. The team will transfer it soon.','ส่งคำขอถอนแล้ว ทีมงานจะโอนให้เร็วๆ นี้'));state._bal=null;loadBalance()}catch(err){toast(err.message)}
+}
+/* admin: escrow overview, disputes, refunds, payouts */
+function adminEscrowHtml(d){
+  const e=d.escrow;if(!e)return '';const m=n=>'฿'+Number(n).toLocaleString(undefined,{minimumFractionDigits:2});
+  const rs={fake:'Looks fake',not_as_described:'Not as described',not_received:'Not received',other:'Other'};
+  const ds=(e.disputes||[]);
+  return `<section><h2>Escrow</h2><p class="sub">Gateway: ${e.on?'ON ('+esc(e.mode)+')':'OFF (sellers are paid directly)'} · Held for buyers' open orders: <strong>${m(e.held)}</strong> · Owed to sellers (available): <strong>${m(e.owed_to_sellers)}</strong> · Auto-release after ${e.release_days} days · Fee ${e.fee_pct}%</p>
+  <h3>Disputes (${ds.filter(x=>x.status==='open').length} open)</h3>${ds.map(x=>`<div class="admin-row" style="display:block"><div><strong>Order #${x.order_id}</strong> · ${esc(x.store_name||'')} · ${m(x.line_amount||0)} · <span class="tr-chip warn">${esc(rs[x.reason]||x.reason)}</span> ${x.status==='open'?'':'<span class="sub">('+esc(x.status)+': '+esc(x.outcome)+')</span>'}</div>
+    ${x.note?`<div class="sub">Buyer: ${esc(x.note)}</div>`:''}<div class="sub">Tracking ${esc(x.tracking_number||'-')} · cross-check ${esc(x.evidence_match_status||'-')} ${x.packing_video_url?`· <a href="${esc(x.packing_video_url)}" target="_blank" rel="noopener">packing video</a>`:''} ${x.unboxing_video_url?`· <a href="${esc(x.unboxing_video_url)}" target="_blank" rel="noopener">unboxing video</a>`:''}</div>
+    ${x.status==='open'?`<div class="toolbar" style="margin-top:6px"><button class="btn btn-blue" onclick="decideDispute(${x.id},'release')">Release to seller</button><button class="btn btn-danger" onclick="decideDispute(${x.id},'refund')">Refund buyer</button></div>`:''}</div>`).join('')||'<p class="sub">None.</p>'}
+  <h3>Refunds to send (${(e.refunds||[]).length})</h3><p class="sub">Transfer the money back to the buyer yourself (contact them), then mark it done.</p>${(e.refunds||[]).map(r=>`<div class="admin-row"><div>Order #${r.order_id} · ${esc(r.store_name||'')} · <strong>${m(r.amount)}</strong></div><button class="btn btn-outline" onclick="refundDone(${r.order_id},${r.store_id})">Mark refunded</button></div>`).join('')||'<p class="sub">None.</p>'}
+  <h3>Seller payouts (${(e.payouts||[]).filter(x=>x.status==='requested').length} waiting)</h3>${(e.payouts||[]).map(x=>`<div class="admin-row" style="display:block"><div><strong>${esc(x.store_name||'')}</strong> · ${m(x.amount)} · ${esc(x.status)} · ${new Date(x.created_at).toLocaleDateString()}</div><div class="sub">${esc(x.bank)} ${esc(x.account)} · ${esc(x.account_name)} ${x.ref?'· ref '+esc(x.ref):''}</div>
+    ${x.status==='requested'?`<div class="toolbar" style="margin-top:6px"><button class="btn btn-blue" onclick="decidePayout(${x.id},'paid')">I transferred it</button><button class="btn btn-danger" onclick="decidePayout(${x.id},'rejected')">Reject</button></div>`:''}</div>`).join('')||'<p class="sub">None.</p>'}</section>`;
+}
+async function adminPost(url,body){await api(url,{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:JSON.stringify(body)});toast('OK');loadAdmin()}
+async function decideDispute(id,outcome){
+  const note=prompt(outcome==='release'?'Note (why the seller is right):':'Note (why the buyer is right):','');if(note===null)return;
+  if(!confirm(outcome==='release'?'Release the money to the seller?':'Refund the buyer? The money will be marked as owed back to the buyer.'))return;
+  try{await adminPost('/api/admin/dispute-decision',{id,outcome,note})}catch(e){toast(e.message)}
+}
+async function refundDone(order_id,store_id){const ref=prompt('Refund reference (optional):','');if(ref===null)return;try{await adminPost('/api/admin/refund-done',{order_id,store_id,ref})}catch(e){toast(e.message)}}
+async function decidePayout(id,decision){
+  const ref=decision==='paid'?prompt('Transfer reference (optional):',''):prompt('Reason for rejecting:','');if(ref===null)return;
+  try{await adminPost('/api/admin/payout-decision',decision==='paid'?{id,decision,ref}:{id,decision,note:ref})}catch(e){toast(e.message)}
+}
 function payPage(id){
   if(needBuyer('pay/'+id))return '';
   if(!state._pay||state._payId!==id){loadPay(id);return shell(`<p class="sub">${L('Loading…','กำลังโหลด…')}</p>`)}
-  const p=state._pay;if(p.failed)return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="notice bad" style="margin-top:12px">${esc(p.error||'')}</div>`);
+  const p=state._pay;
+  if(p.mode==='gateway'&&!p.failed)return gwPayPage(p);
+  if(p.failed)return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="notice bad" style="margin-top:12px">${esc(p.error||'')}</div>`);
   return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="section-head"><div><h1 class="screen-title">${L('Pay for order','ชำระเงินออเดอร์')} #${p.order_id}</h1><p>${L('Scan with any Thai banking app. The amount is filled in for you.','สแกนด้วยแอปธนาคารใดก็ได้ ยอดเงินใส่ให้แล้ว')}</p></div></div>
   ${state._slipMsg?`<div class="notice ${state._slipMsg.ok?'good':'warn'}" style="margin-bottom:12px">${esc(L(state._slipMsg.en,state._slipMsg.th))}</div>`:''}
   ${PAY_CSS}${p.groups.map(payCard).join('')}
@@ -137,7 +255,7 @@ const PAY_CHECK_TXT={amount_mismatch:['amount does not match','ยอดไม�
 function payLabel(o){
   const m={pending:['Waiting for payment','รอชำระเงิน'],slip_uploaded:['Slip received, waiting for confirmation','ได้รับสลิปแล้ว รอยืนยัน'],partially_paid:['Partly paid (some shops still unpaid)','ชำระบางร้านแล้ว'],paid:['Paid ✓','ชำระแล้ว ✓'],rejected:['Payment rejected','การชำระเงินถูกปฏิเสธ']}[o.payment_status]||[o.payment_status,o.payment_status];
   const c=o.payment_status!=='paid'&&PAY_CHECK_TXT[o.pay_check];
-  return L('Payment: ','การชำระเงิน: ')+L(m[0],m[1])+(c?' · '+L(c[0],c[1]):'')
+  return L('Payment: ','การชำระเงิน: ')+L(m[0],m[1])+(c?' · '+L(c[0],c[1]):'')+escrowHtml(o)
 }
 
 /* ================= community chat ================= */
@@ -208,7 +326,8 @@ async function loadMyProducts(){
   finally{state._myProductsBusy=false}
   if(state.page==='seller-dashboard')render()
 }
-function sellerListingsPanel(){
+function sellerListingsPanel(){return sellerListings0()+sellerBalancePanel()}
+function sellerListings0(){
   const m=state._myProducts;
   if(!m||Date.now()-(state._myProductsAt||0)>30000){if(!state._myProductsBusy)loadMyProducts()}
   if(!m)return `<section class="panel" style="margin-top:14px"><h2>${L('My listings','สินค้าที่ลงขายของฉัน')}</h2><p class="sub">${L('Loading…','กำลังโหลด…')}</p></section>`;
@@ -230,7 +349,7 @@ async function removeListing(id){
 /* ================= admin: payments waiting for a human ================= */
 function adminPaymentsHtml(d){
   const pr=d.payments_review||[];
-  return `<section><h2>Payments to confirm (${pr.length})</h2><p class="sub">${d.auto_verify?'Automatic slip checking is ON. These are slips it could not confirm.':'Automatic slip checking is OFF. Check each slip against your bank, then confirm.'}</p>${pr.map(o=>`<div class="admin-row" style="display:block"><div><strong>Order #${o.id}</strong> <span class="sub">฿${Number(o.total).toLocaleString()} · ${new Date(o.created_at).toLocaleString()} · ${esc(o.pay_check||'')}</span></div>${o.slip_url?`<div style="margin:6px 0"><a href="${esc(o.slip_url)}" target="_blank" rel="noopener">View latest slip</a></div>`:''}${o.groups.map(g=>`<div class="order-row"><div class="grow">${esc(g.store_name)} · ฿${Number(g.amount).toLocaleString()} · ${esc(g.status)}</div>${g.status==='paid'?'':`<button class="btn btn-outline" onclick="decidePayment(${o.id},${g.store_id},'paid')">Mark paid</button><button class="btn btn-outline" onclick="decidePayment(${o.id},${g.store_id},'rejected')">Reject</button>`}</div>`).join('')}</div>`).join('')||'<div class="sub">Nothing waiting.</div>'}</section>`;
+  return adminEscrowHtml(d)+`<section><h2>Payments to confirm (${pr.length})</h2><p class="sub">${d.auto_verify?'Automatic slip checking is ON. These are slips it could not confirm.':'Automatic slip checking is OFF. Check each slip against your bank, then confirm.'}</p>${pr.map(o=>`<div class="admin-row" style="display:block"><div><strong>Order #${o.id}</strong> <span class="sub">฿${Number(o.total).toLocaleString()} · ${new Date(o.created_at).toLocaleString()} · ${esc(o.pay_check||'')}</span></div>${o.slip_url?`<div style="margin:6px 0"><a href="${esc(o.slip_url)}" target="_blank" rel="noopener">View latest slip</a></div>`:''}${o.groups.map(g=>`<div class="order-row"><div class="grow">${esc(g.store_name)} · ฿${Number(g.amount).toLocaleString()} · ${esc(g.status)}</div>${g.status==='paid'?'':`<button class="btn btn-outline" onclick="decidePayment(${o.id},${g.store_id},'paid')">Mark paid</button><button class="btn btn-outline" onclick="decidePayment(${o.id},${g.store_id},'rejected')">Reject</button>`}</div>`).join('')}</div>`).join('')||'<div class="sub">Nothing waiting.</div>'}</section>`;
 }
 async function decidePayment(oid,sid,decision){
   if(!confirm(decision==='paid'?'Mark this shop as paid? Only do this after you saw the money in the seller account.':'Reject this payment?'))return;
@@ -242,6 +361,9 @@ function communityAfterRender(){
   // keep the Shops page fresh: new shops appear without a manual reload
   if(state.page==='shops'&&Date.now()-(state._storesAt||0)>8000){state._storesAt=Date.now();api('/api/stores',{quiet:true}).then(x=>{state.stores=x;if(state.page==='shops')render()}).catch(()=>{})}
   if(state.page==='community'){chatInit()}else chatStop();
+  if(/^pay\//.test(state.page)&&state._pay&&state._pay.mode==='gateway'&&!state._pay.paid){if(!PAYPOLL.t)PAYPOLL.t=setInterval(payPoll,4000)}else if(PAYPOLL.t){clearInterval(PAYPOLL.t);PAYPOLL.t=0}
+  const gw=(state._orders||[]).some(o=>o.gateway),gs=document.getElementById('gwHide');
+  if(gw&&!gs)document.head.insertAdjacentHTML('beforeend','<style id="gwHide">label.btn:has(input[onchange*="\'slip\'"]){display:none}</style>');else if(!gw&&gs)gs.remove();
   // show/hide password on every password field
   document.querySelectorAll('input[type=password]').forEach(inp=>{
     if(inp.dataset.pw)return;inp.dataset.pw='1';

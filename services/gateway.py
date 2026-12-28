@@ -7,6 +7,7 @@ Supported providers (pick ONE by setting its keys on Render; never put keys in c
                          COLLECTRA_BEAM_ENV=production   only when live; anything else uses the playground (test)
   Xendit (Thailand)      COLLECTRA_XENDIT_SECRET_KEY     xnd_development_... (test) or xnd_production_... (live)
 
+  COLLECTRA_XENDIT_CHANNEL       force one Xendit channel code (normally found automatically)
   COLLECTRA_GATEWAY=off          switch the gateway off even when a key exists
   COLLECTRA_GATEWAY_PROVIDER     omise | beam | xendit   (only needed when keys for more than one are set)
   COLLECTRA_OPN_URL / COLLECTRA_BEAM_URL / COLLECTRA_XENDIT_URL   base-URL overrides (used by tests only)
@@ -128,6 +129,7 @@ def _beam_norm(c):
 
 # ---------------------------------------------------------------- Xendit
 XENDIT_VERSION = '2024-11-11'
+_XENDIT_OK: dict = {}      # the channel code that worked last time
 
 
 def _xendit(method, path, payload=None):
@@ -174,11 +176,32 @@ def create_promptpay_charge(order_id: int, amount_thb: float) -> dict:
         if not out['expires_at']: out['expires_at'] = expires
         out['order_id'] = str(order_id)
     else:
-        st, body = _xendit('POST', '/v3/payment_requests', {
-            'reference_id': f'collectra-order-{order_id}-{int(datetime.now().timestamp())}', 'type': 'PAY', 'country': 'TH', 'currency': 'THB',
-            'request_amount': amount, 'capture_method': 'AUTOMATIC', 'channel_code': 'QRPROMPTPAY',
-            'channel_properties': {'expires_at': expires, 'qr_string_type': 'DYNAMIC'}, 'description': f'Collectra order #{order_id}'})
-        if st not in (200, 201) or not (body.get('payment_request_id') or body.get('id')): return {'ok': False, 'error': _err(st, body)}
+        # Xendit's docs disagree on the channel code for Thailand (product pages say PROMPTPAY, one API example says
+        # QRPROMPTPAY), so try the likely ones in turn and remember the one that works.
+        ref = f'collectra-order-{order_id}-{int(datetime.now().timestamp())}'
+        forced = _env('COLLECTRA_XENDIT_CHANNEL')
+        tries = [(forced, {'expires_at': expires})] if forced else [
+            (_XENDIT_OK.get('code') or 'PROMPTPAY', _XENDIT_OK.get('props', {'expires_at': expires})),
+            ('PROMPTPAY', {'expires_at': expires}), ('PROMPTPAY', {}),
+            ('QRPROMPTPAY', {'expires_at': expires, 'qr_string_type': 'DYNAMIC'})]
+        seen, errors, body, st = set(), [], {}, 0
+        for code, props in tries:
+            key = (code, tuple(sorted(props)))
+            if key in seen: continue
+            seen.add(key)
+            props = {k: (expires if k == 'expires_at' else v) for k, v in props.items()}
+            payload = {'reference_id': ref, 'type': 'PAY', 'country': 'TH', 'currency': 'THB', 'request_amount': amount,
+                       'capture_method': 'AUTOMATIC', 'channel_code': code, 'description': f'Collectra order #{order_id}'}
+            if props: payload['channel_properties'] = props
+            st, body = _xendit('POST', '/v3/payment_requests', payload)
+            if st in (200, 201) and (body.get('payment_request_id') or body.get('id')):
+                _XENDIT_OK.update({'code': code, 'props': {k: (None if k == 'expires_at' else v) for k, v in props.items()}})
+                break
+            errors.append(f'{code}: {_err(st, body)}')
+            if st not in (400, 404, 422): break         # a key / network / rate-limit problem: retrying other codes will not help
+        else:
+            return {'ok': False, 'error': ' | '.join(errors)[:300]}
+        if not (st in (200, 201) and (body.get('payment_request_id') or body.get('id'))): return {'ok': False, 'error': ' | '.join(errors)[:300]}
         out = _xendit_norm(body)
         if not out['expires_at']: out['expires_at'] = expires
         out['order_id'] = str(order_id)

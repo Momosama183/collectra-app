@@ -356,6 +356,55 @@ def init_db():
     _ensure_column(cur, 'stores', 'suspended', 'INTEGER DEFAULT 0')
     _ensure_column(cur, 'stores', 'promptpay_id', "TEXT DEFAULT ''")
     _ensure_column(cur, 'addresses', 'archived', 'INTEGER DEFAULT 0')
+    # ---- escrow: Collectra holds the buyer's money until the buyer confirms (or the auto-release timer runs out) ----
+    for col, definition in [('shipped_at', "TEXT DEFAULT ''"), ('received_at', "TEXT DEFAULT ''")]:
+        _ensure_column(cur, 'orders', col, definition)
+    for col, definition in [('escrow', "TEXT DEFAULT ''"), ('held_at', "TEXT DEFAULT ''"), ('released_at', "TEXT DEFAULT ''"), ('fee', 'REAL DEFAULT 0')]:
+        _ensure_column(cur, 'order_payments', col, definition)
+    for col in ('payout_bank', 'payout_account', 'payout_name'):
+        _ensure_column(cur, 'stores', col, "TEXT DEFAULT ''")
+    cur.executescript('''
+    CREATE TABLE IF NOT EXISTS gateway_charges (
+        charge_id TEXT PRIMARY KEY,
+        order_id INTEGER NOT NULL,
+        amount REAL NOT NULL,
+        status TEXT DEFAULT 'pending',
+        qr_data TEXT DEFAULT '',
+        expires_at TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS seller_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        store_id INTEGER NOT NULL,
+        order_id INTEGER DEFAULT 0,
+        kind TEXT NOT NULL,
+        amount REAL NOT NULL,
+        note TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_sale ON seller_ledger(order_id, store_id, kind) WHERE kind IN ('sale','fee');
+    CREATE TABLE IF NOT EXISTS payouts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        store_id INTEGER NOT NULL,
+        amount REAL NOT NULL,
+        status TEXT DEFAULT 'requested',
+        bank TEXT DEFAULT '', account TEXT DEFAULT '', account_name TEXT DEFAULT '',
+        ref TEXT DEFAULT '', note TEXT DEFAULT '',
+        created_at TEXT NOT NULL, decided_at TEXT DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS disputes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id INTEGER NOT NULL,
+        store_id INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        note TEXT DEFAULT '',
+        status TEXT DEFAULT 'open',
+        outcome TEXT DEFAULT '',
+        admin_note TEXT DEFAULT '',
+        created_at TEXT NOT NULL, resolved_at TEXT DEFAULT '',
+        UNIQUE(order_id, store_id)
+    );
+    ''')
     for col in ('nickname', 'bio', 'avatar_url', 'fav_groups'):
         _ensure_column(cur, 'buyers', col, "TEXT DEFAULT ''")
     for i, (slug, en, th) in enumerate([('general', 'General', 'ทั่วไป'), ('kpop', 'K-pop', 'K-pop'), ('tpop', 'T-pop', 'T-pop'),

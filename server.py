@@ -6,7 +6,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 from email.parser import BytesParser
 from email.policy import default
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 ROOT=Path(__file__).resolve().parent
 PUBLIC=ROOT/'public'
@@ -18,6 +18,7 @@ from services.db import init_db, connect, now_iso
 from services.ai_service import AIService
 from services import id_check
 from services import slipverify
+from services import gateway
 
 
 def load_env():
@@ -118,7 +119,7 @@ def order_groups(con,oid):
     out=[]
     for r in con.execute('''SELECT op.*,s.name store_name,s.promptpay_id pid FROM order_payments op LEFT JOIN stores s ON s.id=op.store_id
         WHERE op.order_id=? ORDER BY op.store_id''',(oid,)).fetchall():
-        out.append({'store_id':r['store_id'],'store_name':r['store_name'] or '-','amount':r['amount'],'pid':r['pid'] or '','paid':r['status']=='paid','status':r['status'],'trans_ref':r['trans_ref']})
+        out.append({'store_id':r['store_id'],'store_name':r['store_name'] or '-','amount':r['amount'],'pid':r['pid'] or '','paid':r['status']=='paid','status':r['status'],'trans_ref':r['trans_ref'],'escrow':r['escrow']})
     return out
 
 def refresh_order_payment(con,oid):
@@ -126,6 +127,49 @@ def refresh_order_payment(con,oid):
     if gs and len(paid)==len(gs): con.execute("UPDATE orders SET payment_status='paid',status=CASE WHEN status='Awaiting Payment' THEN 'Paid' ELSE status END WHERE id=?",(oid,))
     elif paid: con.execute("UPDATE orders SET payment_status='partially_paid' WHERE id=?",(oid,))
     return gs
+
+# ---------------- escrow: Collectra holds the buyer's money until the buyer confirms ----------------
+RELEASE_DAYS=int(os.getenv('COLLECTRA_RELEASE_DAYS','7'))      # auto-release this many days after the seller adds tracking
+FEE_PCT=float(os.getenv('COLLECTRA_FEE_PCT','0'))               # Collectra's commission in percent (0 during launch)
+MIN_PAYOUT=float(os.getenv('COLLECTRA_MIN_PAYOUT','100'))
+DISPUTE_REASONS=('fake','not_as_described','not_received','other')
+GW_LOCK=threading.Lock()
+BANKS=('KBANK','SCB','KTB','BBL','BAY','TTB','GSB','CIMB','UOB','KKP','LH','BAAC','GHB','ICBC','TISCO','OTHER')
+
+def gateway_mark_paid(con,oid,ch):
+    """ch is a charge we just fetched from the provider's API (never a webhook body). Marks every shop line of the order paid and held."""
+    o=con.execute('SELECT total FROM orders WHERE id=?',(oid,)).fetchone()
+    if not o or not ch.get('ok') or not ch.get('paid'): return False
+    if abs(float(ch.get('amount',0))-round(o['total'],2))>0.01 or ch.get('currency','thb')!='thb': return False
+    if str(ch.get('order_id',''))!=str(oid): return False
+    now=now_iso(); order_groups(con,oid)
+    con.execute("UPDATE order_payments SET status='paid',method='gateway',trans_ref=?,paid_at=?,escrow='held',held_at=? WHERE order_id=? AND status!='paid'",(ch['charge_id'],now,now,oid))
+    con.execute("UPDATE gateway_charges SET status='successful' WHERE charge_id=?",(ch['charge_id'],))
+    refresh_order_payment(con,oid)
+    return True
+
+def release_line(con,oid,sid,allow=('held',)):
+    r=con.execute('SELECT * FROM order_payments WHERE order_id=? AND store_id=?',(oid,sid)).fetchone()
+    if not r or r['escrow'] not in allow: return False
+    fee=round(r['amount']*FEE_PCT/100.0,2); now=now_iso()
+    con.execute("UPDATE order_payments SET escrow='released',released_at=?,fee=? WHERE order_id=? AND store_id=?",(now,fee,oid,sid))
+    con.execute('INSERT OR IGNORE INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(sid,oid,'sale',r['amount'],'',now))
+    if fee>0: con.execute('INSERT OR IGNORE INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(sid,oid,'fee',-fee,'commission',now))
+    return True
+
+def run_auto_release(con):
+    cut=(datetime.now(timezone.utc)-timedelta(days=RELEASE_DAYS)).isoformat(timespec='seconds')
+    rows=con.execute("SELECT op.order_id,op.store_id FROM order_payments op JOIN orders o ON o.id=op.order_id WHERE op.escrow='held' AND o.shipped_at!='' AND o.shipped_at<?",(cut,)).fetchall()
+    for r in rows: release_line(con,r['order_id'],r['store_id'])
+    if rows: con.commit()
+    return len(rows)
+
+def seller_balance(con,sid):
+    avail=con.execute('SELECT COALESCE(SUM(amount),0) a FROM seller_ledger WHERE store_id=?',(sid,)).fetchone()['a']
+    pend=con.execute("SELECT COALESCE(SUM(amount),0) a FROM order_payments WHERE store_id=? AND escrow IN ('held','disputed')",(sid,)).fetchone()['a']
+    return round(avail,2),round(pend,2)
+
+def mask_acct(a): return ('x'*max(0,len(a)-4)+a[-4:]) if a else ''
 
 def months_since(iso):
     try:
@@ -405,7 +449,7 @@ def display_name(full):
 
 def public_store(d):
     """Strip the private seller token before sending a store to a public (non-admin) endpoint."""
-    d=dict(d); d.pop('token',None); d.pop('promptpay_id',None); return d
+    d=dict(d); [d.pop(k,None) for k in ('token','promptpay_id','payout_bank','payout_account','payout_name')]; return d
 
 def product_with_store(row, con):
     d=dict(row)
@@ -543,10 +587,13 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/orders':
                 device=self.buyer_owner(con)
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
-                out=[]
+                out=[]; run_auto_release(con)
                 for r in con.execute('SELECT * FROM orders WHERE device_id=? ORDER BY id DESC',(device,)).fetchall():
-                    d=dict(r); d['items']=[dict(x) for x in con.execute('SELECT * FROM order_items WHERE order_id=?',(r['id'],)).fetchall()]; out.append(d)
-                return self.send_json(out)
+                    d=dict(r); d['items']=[dict(x) for x in con.execute('SELECT * FROM order_items WHERE order_id=?',(r['id'],)).fetchall()]
+                    d['escrow']=[{'store_id':g['store_id'],'store_name':g['store_name'],'amount':g['amount'],'status':g['status'],'escrow':g['escrow']} for g in order_groups(con,r['id'])]
+                    d['release_at']=(datetime.fromisoformat(r['shipped_at'])+timedelta(days=RELEASE_DAYS)).isoformat(timespec='seconds') if r['shipped_at'] else ''
+                    d['gateway']=gateway.enabled(); out.append(d)
+                con.commit(); return self.send_json(out)
             if path=='/api/buyer/me':
                 b=self.buyer_auth(con)
                 if not b: return self.send_json({'error':NEED_LOGIN},401)
@@ -599,6 +646,31 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError: oid=0
                 o=con.execute('SELECT * FROM orders WHERE id=? AND device_id=?',(oid,device)).fetchone()
                 if not o: return self.send_json({'error':'Order not found'},404)
+                if gateway.enabled():
+                    gs=order_groups(con,oid); out={'order_id':oid,'total':round(o['total'],2),'mode':'gateway','gateway_mode':gateway.mode(),
+                        'groups':[{'store_id':g['store_id'],'store_name':g['store_name'],'amount':g['amount'],'status':g['status'],'escrow':g['escrow']} for g in gs]}
+                    if all(g['paid'] for g in gs): out['paid']=True
+                    else:
+                        with GW_LOCK:
+                            ch=con.execute("SELECT * FROM gateway_charges WHERE order_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",(oid,)).fetchone()
+                            if ch and ch['status']=='pending':
+                                res=gateway.get_charge(ch['charge_id'])
+                                if res.get('ok') and res['paid']: gateway_mark_paid(con,oid,res); ch=None; out['paid']=True
+                                elif res.get('ok') and res['status'] in ('expired','failed','reversed'):
+                                    con.execute("UPDATE gateway_charges SET status=? WHERE charge_id=?",(res['status'],ch['charge_id'])); ch=None
+                            if not out.get('paid') and (not ch or ch['status']!='pending'):
+                                res=gateway.create_promptpay_charge(oid,round(o['total'],2))
+                                if res.get('ok'):
+                                    qr=gateway.fetch_qr_data_uri(res['qr_url'])
+                                    con.execute('INSERT INTO gateway_charges(charge_id,order_id,amount,status,qr_data,expires_at,created_at) VALUES(?,?,?,?,?,?,?)',(res['charge_id'],oid,round(o['total'],2),'pending',qr,res['expires_at'],now_iso()))
+                                    ch=con.execute('SELECT * FROM gateway_charges WHERE charge_id=?',(res['charge_id'],)).fetchone()
+                                else: out['qr_error']=res.get('error','')
+                            if ch and ch['status']=='pending': out['qr']=ch['qr_data']; out['expires_at']=ch['expires_at']
+                        con.commit()
+                        if out.get('paid'):
+                            out['groups']=[{'store_id':g['store_id'],'store_name':g['store_name'],'amount':g['amount'],'status':g['status'],'escrow':g['escrow']} for g in order_groups(con,oid)]
+                    out['payment_status']=con.execute('SELECT payment_status FROM orders WHERE id=?',(oid,)).fetchone()['payment_status']
+                    return self.send_json(out)
                 groups=[]
                 for r in con.execute('''SELECT p.store_id, SUM(oi.unit_price*oi.qty) amt FROM order_items oi JOIN products p ON p.id=oi.product_id
                     WHERE oi.order_id=? GROUP BY p.store_id ORDER BY p.store_id''',(oid,)).fetchall():
@@ -609,6 +681,14 @@ class Handler(BaseHTTPRequestHandler):
                         g['qr']=qr_data_uri(promptpay_payload(st['promptpay_id'],amt)); g['payee']=mask_pid(st['promptpay_id'])
                     groups.append(g)
                 con.commit(); return self.send_json({'order_id':oid,'total':round(o['total'],2),'payment_status':o['payment_status'],'groups':groups,'qr_available':bool(segno),'auto_verify':slipverify.enabled(),'pay_check':o['pay_check'] if 'pay_check' in o.keys() else ''})
+            if path=='/api/seller/balance':
+                auth=self.seller_auth(con)
+                if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                sel,st=auth; run_auto_release(con); avail,pend=seller_balance(con,st['id'])
+                return self.send_json({'available':avail,'pending':pend,'min_payout':MIN_PAYOUT,'release_days':RELEASE_DAYS,'fee_pct':FEE_PCT,
+                    'account':{'bank':st['payout_bank'],'account':mask_acct(st['payout_account']),'name':st['payout_name'],'set':bool(st['payout_account'])},
+                    'payouts':[dict(r) for r in con.execute('SELECT id,amount,status,ref,note,created_at,decided_at FROM payouts WHERE store_id=? ORDER BY id DESC LIMIT 20',(st['id'],)).fetchall()],
+                    'ledger':[dict(r) for r in con.execute('SELECT order_id,kind,amount,created_at FROM seller_ledger WHERE store_id=? ORDER BY id DESC LIMIT 30',(st['id'],)).fetchall()]})
             if path=='/api/seller/challenge': return self.send_json(make_challenge())
             if path=='/api/seller/me':
                 auth=self.seller_auth(con)
@@ -670,8 +750,17 @@ class Handler(BaseHTTPRequestHandler):
                 pay_review=[]
                 for r in con.execute("SELECT id,total,slip_url,pay_check,created_at,payment_status FROM orders WHERE payment_status IN ('slip_uploaded','partially_paid') ORDER BY id DESC LIMIT 50").fetchall():
                     o=dict(r); o['groups']=[{k:g[k] for k in ('store_id','store_name','amount','status')} for g in order_groups(con,r['id'])]; pay_review.append(o)
+                run_auto_release(con)
+                disputes=[dict(r) for r in con.execute('''SELECT d.*,s.name store_name,o.total order_total,o.tracking_number,o.packing_video_url,o.unboxing_video_url,o.evidence_match_status,op.amount line_amount
+                    FROM disputes d LEFT JOIN stores s ON s.id=d.store_id LEFT JOIN orders o ON o.id=d.order_id LEFT JOIN order_payments op ON op.order_id=d.order_id AND op.store_id=d.store_id
+                    ORDER BY (d.status='open') DESC, d.id DESC LIMIT 60''').fetchall()]
+                payouts=[dict(r) for r in con.execute('SELECT p.*,s.name store_name FROM payouts p LEFT JOIN stores s ON s.id=p.store_id ORDER BY (p.status=\'requested\') DESC,p.id DESC LIMIT 60').fetchall()]
+                refunds=[dict(r) for r in con.execute("SELECT op.order_id,op.store_id,op.amount,s.name store_name FROM order_payments op LEFT JOIN stores s ON s.id=op.store_id WHERE op.escrow='refund_due' ORDER BY op.order_id").fetchall()]
+                held=con.execute("SELECT COALESCE(SUM(amount),0) a FROM order_payments WHERE escrow IN ('held','disputed')").fetchone()['a']
+                owed=con.execute("SELECT COALESCE(SUM(amount),0) a FROM seller_ledger").fetchone()['a']
+                escrow={'on':gateway.enabled(),'mode':gateway.mode(),'held':round(held,2),'owed_to_sellers':round(owed,2),'release_days':RELEASE_DAYS,'fee_pct':FEE_PCT,'disputes':disputes,'payouts':payouts,'refunds':refunds}
                 con.commit()
-                return self.send_json({'payments_review':pay_review,'auto_verify':slipverify.enabled(),'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
+                return self.send_json({'escrow':escrow,'payments_review':pay_review,'auto_verify':slipverify.enabled(),'buyers':buyers,'applications':apps,'tickets':tickets,'verifications':verifs,'stores':stores,'references':refs,'reports':reports,'strikes':strikes,'links':link_stats(con),'now':now_iso(),
                     'chat_flags':[dict(r) for r in con.execute('''SELECT f.id,f.message_id,f.reason,f.created_at,m.text,m.name,m.author,m.channel,m.deleted,
                         (SELECT COUNT(*) FROM chat_flags f2 WHERE f2.message_id=f.message_id) n FROM chat_flags f JOIN chat_messages m ON m.id=f.message_id
                         WHERE f.status='open' ORDER BY f.id DESC LIMIT 50''').fetchall()]})
@@ -816,7 +905,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not tn: return self.send_json({'error':'Enter the tracking number'},400)
                 if not con.execute('SELECT 1 FROM order_items oi JOIN products p ON p.id=oi.product_id WHERE oi.order_id=? AND p.store_id=?',(oid,st['id'])).fetchone():
                     return self.send_json({'error':'This store has no items in that order'},403)
-                con.execute("UPDATE orders SET tracking_number=?,status='Shipped' WHERE id=?",(tn,oid)); con.commit()
+                con.execute("UPDATE orders SET tracking_number=?,status='Shipped',shipped_at=CASE WHEN shipped_at='' THEN ? ELSE shipped_at END WHERE id=?",(tn,now_iso(),oid)); con.commit()
                 return self.send_json({'ok':True})
             if path=='/api/seller/register':
                 fields,files=parse_multipart(self)
@@ -964,6 +1053,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not con.execute('SELECT 1 FROM orders WHERE id=?',(oid,)).fetchone():
                     return self.send_json({'error':'Order not found'},404)
                 ai_result=None
+                if path=='/api/payment-slip' and gateway.enabled():
+                    return self.send_json({'error':'Payments through Collectra are detected automatically. No slip is needed. / ชำระผ่าน QR ของ Collectra ระบบตรวจพบอัตโนมัติ ไม่ต้องส่งสลิป'},400)
                 if path=='/api/payment-slip':
                     me=self.buyer_verified_owner(con)
                     if not me: return self.send_json({'error':NEED_LOGIN},401)
@@ -1291,6 +1382,101 @@ class Handler(BaseHTTPRequestHandler):
                 if not m: return self.send_json({'error':'Message not found'},404)
                 if m['author']==who: return self.send_json({'error':'You cannot report your own message'},400)
                 con.execute('INSERT OR IGNORE INTO chat_flags(message_id,reporter,reason,created_at) VALUES(?,?,?,?)',(mid,who,clean_text(d.get('reason'),200),now_iso()))
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/gateway/webhook':
+                # A notice from the payment provider. Its content is never trusted: we fetch the charge from the provider ourselves.
+                try: d=self.read_json()
+                except Exception: d={}
+                cid=str(((d.get('data') or {}).get('id') if isinstance(d,dict) else '') or '')
+                row=con.execute('SELECT * FROM gateway_charges WHERE charge_id=?',(cid,)).fetchone() if cid else None
+                if row and gateway.enabled():
+                    res=gateway.get_charge(cid)
+                    if res.get('ok') and res['paid']: gateway_mark_paid(con,row['order_id'],res)
+                    elif res.get('ok') and res['status'] in ('expired','failed','reversed'): con.execute('UPDATE gateway_charges SET status=? WHERE charge_id=?',(res['status'],cid))
+                    con.commit()
+                return self.send_json({'ok':True})
+            if path=='/api/order-received':
+                device=self.buyer_verified_owner(con)
+                if not device: return self.send_json({'error':NEED_LOGIN},401)
+                d=self.read_json(); oid=int(d.get('order_id',0) or 0)
+                o=con.execute('SELECT * FROM orders WHERE id=? AND device_id=?',(oid,device)).fetchone()
+                if not o: return self.send_json({'error':'Order not found'},404)
+                if not o['tracking_number']: return self.send_json({'error':'The seller has not shipped this order yet'},400)
+                n=sum(1 for g in order_groups(con,oid) if release_line(con,oid,g['store_id']))
+                if not n: return self.send_json({'error':'There is no held payment to release for this order'},400)
+                con.execute("UPDATE orders SET received_at=?,status='Completed' WHERE id=?",(now_iso(),oid))
+                con.commit(); return self.send_json({'ok':True,'released':n})
+            if path=='/api/order-dispute':
+                device=self.buyer_verified_owner(con)
+                if not device: return self.send_json({'error':NEED_LOGIN},401)
+                d=self.read_json(); oid=int(d.get('order_id',0) or 0); reason=d.get('reason')
+                if reason not in DISPUTE_REASONS: return self.send_json({'error':'Choose a reason'},400)
+                o=con.execute('SELECT * FROM orders WHERE id=? AND device_id=?',(oid,device)).fetchone()
+                if not o: return self.send_json({'error':'Order not found'},404)
+                lines=[g for g in order_groups(con,oid) if g['escrow']=='held']
+                sid=int(d.get('store_id',0) or 0)
+                if sid: lines=[g for g in lines if g['store_id']==sid]
+                if not lines: return self.send_json({'error':'No held payment to dispute. It may already be released or in a dispute.'},400)
+                if len(lines)>1: return self.send_json({'error':'Choose which shop the problem is with','stores':[{'store_id':g['store_id'],'store_name':g['store_name']} for g in lines]},400)
+                g=lines[0]
+                con.execute('INSERT OR IGNORE INTO disputes(order_id,store_id,reason,note,created_at) VALUES(?,?,?,?,?)',(oid,g['store_id'],reason,clean_text(d.get('note'),600,True),now_iso()))
+                con.execute("UPDATE order_payments SET escrow='disputed' WHERE order_id=? AND store_id=? AND escrow='held'",(oid,g['store_id']))
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/seller/payout-account':
+                auth=self.seller_auth(con)
+                if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                sel,st=auth; d=self.read_json()
+                bank=str(d.get('bank') or '').upper(); acct=re.sub(r'\D','',str(d.get('account') or '')); name=clean_text(d.get('account_name'),80)
+                if bank not in BANKS: return self.send_json({'error':'Choose a bank'},400)
+                if not (10<=len(acct)<=15): return self.send_json({'error':'Account number must be 10 to 15 digits'},400)
+                if len(name)<3: return self.send_json({'error':'Enter the account holder name exactly as it appears on the bank account'},400)
+                key='pa:'+sel['email']; rec=LOGIN_FAILS.get(key,[0,0])
+                if rec[1]>time.time(): return self.send_json({'error':'Too many wrong passwords. Please wait a few minutes.'},429)
+                if not check_password(d.get('password') or '',sel['password_hash'],sel['password_salt']):
+                    rec[0]+=1
+                    if rec[0]>=MAX_FAILS: rec=[0,time.time()+LOCK_SECONDS]
+                    LOGIN_FAILS[key]=rec; return self.send_json({'error':'Enter your account password to change the payout account'},403)
+                LOGIN_FAILS.pop(key,None)
+                con.execute('UPDATE stores SET payout_bank=?,payout_account=?,payout_name=? WHERE id=?',(bank,acct,name,st['id']))
+                notify(sel['email'],'Your Collectra payout account was changed / เปลี่ยนบัญชีรับเงินของร้านคุณแล้ว',
+                    'The bank account where Collectra pays out your sales was just changed. If this was not you, change your password now and contact Collectra support.\n\nบัญชีธนาคารที่ Collectra โอนเงินขายให้ร้านคุณเพิ่งถูกเปลี่ยน หากไม่ใช่คุณ กรุณาเปลี่ยนรหัสผ่านทันทีและติดต่อทีมงาน')
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/seller/payout-request':
+                auth=self.seller_auth(con)
+                if not auth: return self.send_json({'error':'Please log in as a seller'},401)
+                sel,st=auth; run_auto_release(con); avail,_=seller_balance(con,st['id'])
+                if not st['payout_account']: return self.send_json({'error':'Add your bank account first'},400)
+                if avail<MIN_PAYOUT: return self.send_json({'error':'The minimum payout is %.0f baht'%MIN_PAYOUT},400)
+                if con.execute("SELECT 1 FROM payouts WHERE store_id=? AND status='requested'",(st['id'],)).fetchone(): return self.send_json({'error':'You already have a payout waiting for the team'},400)
+                now=now_iso()
+                con.execute('INSERT INTO payouts(store_id,amount,bank,account,account_name,created_at) VALUES(?,?,?,?,?,?)',(st['id'],avail,st['payout_bank'],st['payout_account'],st['payout_name'],now))
+                con.execute('INSERT INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(st['id'],0,'payout',-avail,'payout request',now))
+                con.commit(); return self.send_json({'ok':True,'amount':avail})
+            if path=='/api/admin/dispute-decision':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); dp=con.execute("SELECT * FROM disputes WHERE id=? AND status='open'",(int(d.get('id',0) or 0),)).fetchone()
+                if not dp: return self.send_json({'error':'Open dispute not found'},404)
+                out=d.get('outcome')
+                if out=='release':
+                    if not release_line(con,dp['order_id'],dp['store_id'],allow=('held','disputed')): return self.send_json({'error':'Payment is not held any more'},409)
+                elif out=='refund':
+                    if con.execute("UPDATE order_payments SET escrow='refund_due' WHERE order_id=? AND store_id=? AND escrow IN ('held','disputed')",(dp['order_id'],dp['store_id'])).rowcount==0: return self.send_json({'error':'Payment is not held any more'},409)
+                else: return self.send_json({'error':'Unknown outcome'},400)
+                con.execute("UPDATE disputes SET status='resolved',outcome=?,admin_note=?,resolved_at=? WHERE id=?",(out,clean_text(d.get('note'),300),now_iso(),dp['id']))
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/admin/refund-done':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); oid=int(d.get('order_id',0) or 0); sid=int(d.get('store_id',0) or 0)
+                if con.execute("UPDATE order_payments SET escrow='refunded',note=? WHERE order_id=? AND store_id=? AND escrow='refund_due'",(clean_text(d.get('ref'),120),oid,sid)).rowcount==0: return self.send_json({'error':'No refund waiting for this shop'},404)
+                con.commit(); return self.send_json({'ok':True})
+            if path=='/api/admin/payout-decision':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json(); pr=con.execute("SELECT * FROM payouts WHERE id=? AND status='requested'",(int(d.get('id',0) or 0),)).fetchone()
+                if not pr: return self.send_json({'error':'Payout request not found'},404)
+                act=d.get('decision')
+                if act not in ('paid','rejected'): return self.send_json({'error':'Unknown decision'},400)
+                con.execute('UPDATE payouts SET status=?,ref=?,note=?,decided_at=? WHERE id=?',(act,clean_text(d.get('ref'),120),clean_text(d.get('note'),200),now_iso(),pr['id']))
+                if act=='rejected': con.execute('INSERT INTO seller_ledger(store_id,order_id,kind,amount,note,created_at) VALUES(?,?,?,?,?,?)',(pr['store_id'],0,'payout_back',pr['amount'],'payout rejected',now_iso()))
                 con.commit(); return self.send_json({'ok':True})
             if path=='/api/admin/payment-decision':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)

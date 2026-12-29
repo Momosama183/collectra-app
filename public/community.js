@@ -121,14 +121,22 @@ function saveQrImage(btn){
 document.head.insertAdjacentHTML('beforeend',`<style>.btn[disabled]{opacity:.45;cursor:not-allowed}.esc-box{margin-top:10px;padding:12px 14px;border-radius:14px;background:#fff;border:1px solid #dce8ff;color:var(--ink);font-size:14px;line-height:1.55}.esc-box .toolbar{margin-top:10px}.esc-line+.esc-line{margin-top:6px}.esc-ov{position:fixed;inset:0;z-index:90;background:rgba(40,30,28,.5);display:grid;place-items:center;padding:16px}.esc-modal{background:#fff;border-radius:22px;padding:22px;max-width:420px;width:100%;box-shadow:var(--shadow)}.esc-modal h2{margin:0 0 10px}.esc-sh{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #eef3fc;font-size:14px;text-align:left}.esc-test{background:#fff5c9;color:#765b00;border-radius:12px;padding:8px 12px;font-size:13px;margin-bottom:12px}.esc-bal{font-size:26px;font-weight:900}.esc-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0}.esc-tile{background:#f3f8ff;border-radius:14px;padding:12px}</style>`);
 const PAYPOLL={t:0};
 function gwBreakdown(groups){return `<div style="margin-top:10px">${groups.map(g=>`<div class="esc-sh"><span>${esc(g.store_name)}</span><strong>฿${payMoney(g.amount)}</strong></div>`).join('')}</div>`}
+function cancelBtn(id){return `<div style="margin-top:14px"><button class="ghost" onclick="cancelOrder(${id})">${L('Cancel this order','ยกเลิกออเดอร์นี้')}</button></div>`}
+async function cancelOrder(id){
+  if(!confirm(L('Cancel this order? Do this only if you have not paid. The items go back on sale.','ยกเลิกออเดอร์นี้ใช่ไหม ทำเฉพาะเมื่อยังไม่ได้จ่ายเงิน สินค้าจะกลับไปวางขายตามเดิม')))return;
+  try{await api('/api/order-cancel',{method:'POST',headers:JSON_HDR,body:JSON.stringify({order_id:id})});toast(L('Order cancelled','ยกเลิกออเดอร์แล้ว'));state._pay=null;state._payId=null;state._orders=null;setPage('orders')}catch(e){toast(e.message)}
+}
+function cancelledPage(p){
+  return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="section-head"><div><h1 class="screen-title">${L('Order','ออเดอร์')} #${p.order_id}</h1></div></div>${PAY_CSS}<section class="qr-card"><div class="qr-mark" aria-hidden="true">✕</div><h2>${L('This order was cancelled','ออเดอร์นี้ถูกยกเลิกแล้ว')}</h2><p class="qr-sub">${L('It was not paid, so nothing was charged. You can order again any time.','ยังไม่ได้ชำระเงิน จึงไม่มีการตัดเงิน สั่งซื้อใหม่ได้เสมอ')}</p></section>`);
+}
 function gwPayPage(p){
   const back=`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button>`;
   const head=`<div class="section-head"><div><h1 class="screen-title">${L('Pay for order','ชำระเงินออเดอร์')} #${p.order_id}</h1></div></div>`;
   const test=p.gateway_mode==='test'?`<div class="esc-test">${L('Test mode: no real money moves.','โหมดทดสอบ: ไม่มีการตัดเงินจริง')}</div>`:'';
   const mark='<div class="qr-mark" aria-hidden="true">C</div>';
   if(p.paid)return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card"><div class="qr-mark" aria-hidden="true">✓</div><h2>${L('Payment received','ได้รับชำระเงินแล้ว')}</h2><div class="qr-amount">฿${payMoney(p.total)}</div><p class="qr-sub">${L('Collectra holds your money safely. We pass it to the shop only after you confirm that you received your cards.','Collectra พักเงินของคุณไว้อย่างปลอดภัย และจะโอนให้ร้านหลังจากคุณกดยืนยันว่าได้รับการ์ดแล้วเท่านั้น')}</p>${gwBreakdown(p.groups)}<button class="btn btn-blue" style="margin-top:14px" onclick="setPage('orders')">${L('View my orders','ดูคำสั่งซื้อของฉัน')}</button></section>`);
-  if(!p.qr)return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card">${mark}<div class="notice warn" style="text-align:left">${L('We could not create the QR code right now. Please try again in a moment.','ยังสร้าง QR ไม่ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง')}${p.qr_error?`<div class="sub" style="margin-top:6px">${esc(p.qr_error)}</div>`:''}</div><button class="btn btn-blue" style="margin-top:12px" onclick="state._pay=null;render()">${L('Try again','ลองอีกครั้ง')}</button></section>`);
-  return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card">${mark}<h2>${L('Scan QR to pay Collectra','สแกน QR เพื่อชำระเงินให้ Collectra')}</h2><p class="qr-sub">${L('Use any Thai banking app. The amount is filled in. Collectra holds the money until you receive your cards.','ใช้แอปธนาคารใดก็ได้ ยอดเงินใส่ให้แล้ว Collectra จะพักเงินไว้จนกว่าคุณจะได้รับการ์ด')}</p><img class="qr-img" src="${p.qr}" alt="PromptPay QR"><div class="qr-amount">฿${payMoney(p.total)}</div>${gwBreakdown(p.groups)}<div class="qr-hint" style="margin-top:14px">⏳ ${L('Keep this page open. We detect your payment automatically, no slip needed.','เปิดหน้านี้ค้างไว้ ระบบจะตรวจพบการชำระเงินอัตโนมัติ ไม่ต้องส่งสลิป')}</div><button class="btn btn-outline qr-save" onclick="saveQrImage(this)" data-src="${p.qr}" data-name="collectra-order-${p.order_id}">${L('Save QR as image','บันทึก QR เป็นรูป')}</button></section>`);
+  if(!p.qr)return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card">${mark}<div class="notice warn" style="text-align:left">${L('We could not create the QR code right now. Please try again in a moment.','ยังสร้าง QR ไม่ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง')}${p.qr_error?`<div class="sub" style="margin-top:6px">${esc(p.qr_error)}</div>`:''}</div><button class="btn btn-blue" style="margin-top:12px" onclick="state._pay=null;render()">${L('Try again','ลองอีกครั้ง')}</button>${cancelBtn(p.order_id)}</section>`);
+  return shell(`${back}${head}${PAY_CSS}${test}<section class="qr-card">${mark}<h2>${L('Scan QR to pay Collectra','สแกน QR เพื่อชำระเงินให้ Collectra')}</h2><p class="qr-sub">${L('Use any Thai banking app. The amount is filled in. Collectra holds the money until you receive your cards.','ใช้แอปธนาคารใดก็ได้ ยอดเงินใส่ให้แล้ว Collectra จะพักเงินไว้จนกว่าคุณจะได้รับการ์ด')}</p><img class="qr-img" src="${p.qr}" alt="PromptPay QR"><div class="qr-amount">฿${payMoney(p.total)}</div>${gwBreakdown(p.groups)}<div class="qr-hint" style="margin-top:14px">⏳ ${L('Keep this page open. We detect your payment automatically, no slip needed.','เปิดหน้านี้ค้างไว้ ระบบจะตรวจพบการชำระเงินอัตโนมัติ ไม่ต้องส่งสลิป')}</div><button class="btn btn-outline qr-save" onclick="saveQrImage(this)" data-src="${p.qr}" data-name="collectra-order-${p.order_id}">${L('Save QR as image','บันทึก QR เป็นรูป')}</button>${cancelBtn(p.order_id)}</section>`);
 }
 async function payPoll(){
   const id=state._payId;
@@ -218,9 +226,13 @@ function adminAttentionHtml(d){
   const mailTxt=au.smtp?`${L('sent','ส่งแล้ว')} ${mail.sent||0} · ${L('failed','ล้มเหลว')} ${mail.failed||0}`:L('email is not set up, so notifications are skipped','ยังไม่ได้ตั้งค่าอีเมล จึงยังไม่ส่งแจ้งเตือน');
   return `<section id="adminAttn" class="panel" style="grid-column:1/-1"><h2>${L('Needs attention','ต้องดู')} (${a.reduce((n,x)=>n+x.count,0)})</h2>${rows}
   <p class="sub" style="margin-top:10px">${L('Automation','ระบบอัตโนมัติ')}: ${au.scheduler===false?L('OFF','ปิดอยู่'):L('ON','เปิดอยู่')} · ${L('last ran','รันล่าสุด')} ${esc(when)} · ${L('Emails','อีเมล')}: ${mailTxt}${au.last_error?` · <span style="color:#b3261e">${esc(au.last_error)}</span>`:''}${au.smtp&&!au.admin_email?` · ${L('Set ADMIN_NOTIFY_EMAIL to get the daily summary.','ตั้ง ADMIN_NOTIFY_EMAIL เพื่อรับสรุปประจำวัน')}`:''}</p>
-  <button class="btn btn-ghost" onclick="runAutomation()">${L('Run automation now','สั่งรันระบบอัตโนมัติตอนนี้')}</button></section>`;
+  <button class="btn btn-ghost" onclick="runAutomation()">${L('Run automation now','สั่งรันระบบอัตโนมัติตอนนี้')}</button> <button class="btn btn-ghost" onclick="cancelAllUnpaid()">${L('Cancel all unpaid orders now','ยกเลิกออเดอร์ที่ยังไม่จ่ายทั้งหมดตอนนี้')}</button></section>`;
 }
 async function simulatePay(charge_id){try{await adminPost('/api/admin/simulate-payment',{charge_id});toast(L('Sent. The payment shows up within a minute.','ส่งแล้ว รายการจ่ายจะขึ้นภายใน 1 นาที'))}catch(e){toast(e.message)}}
+async function cancelAllUnpaid(){
+  if(!confirm(L('Cancel every order that has not been paid and put the items back on sale? Paid orders and slips waiting for review are never touched.','ยกเลิกทุกออเดอร์ที่ยังไม่จ่ายเงินและคืนสินค้าเข้าร้านใช่ไหม ออเดอร์ที่จ่ายแล้วและสลิปที่รอตรวจจะไม่ถูกแตะต้อง')))return;
+  try{const r=await api('/api/admin/cancel-unpaid',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:JSON.stringify({hours:0})});toast((r.cancelled||0)+' '+L('orders cancelled','ออเดอร์ถูกยกเลิก'));loadAdmin()}catch(e){toast(e.message)}
+}
 async function runAutomation(){try{await adminPost('/api/admin/run-automation',{})}catch(e){toast(e.message)}}
 function adminEscrowHtml(d){
   const e=d.escrow;if(!e)return adminAttentionHtml(d);const m=n=>'฿'+Number(n).toLocaleString(undefined,{minimumFractionDigits:2});
@@ -250,6 +262,7 @@ function payPage(id){
   if(needBuyer('pay/'+id))return '';
   if(!state._pay||state._payId!==id){loadPay(id);return shell(`<p class="sub">${L('Loading…','กำลังโหลด…')}</p>`)}
   const p=state._pay;
+  if(p.cancelled)return cancelledPage(p);
   if(p.mode==='gateway'&&!p.failed)return gwPayPage(p);
   if(p.failed)return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="notice bad" style="margin-top:12px">${esc(p.error||'')}</div>`);
   return shell(`<button class="ghost" onclick="setPage('orders')">← ${L('Orders','คำสั่งซื้อ')}</button><div class="section-head"><div><h1 class="screen-title">${L('Pay for order','ชำระเงินออเดอร์')} #${p.order_id}</h1><p>${L('Scan with any Thai banking app. The amount is filled in for you.','สแกนด้วยแอปธนาคารใดก็ได้ ยอดเงินใส่ให้แล้ว')}</p></div></div>
@@ -266,7 +279,7 @@ async function paySlip(id,file){
 }
 const PAY_CHECK_TXT={amount_mismatch:['amount does not match','ยอดไม่ตรง'],receiver_mismatch:['receiver does not match','ผู้รับไม่ตรง'],duplicate_slip:['slip already used','สลิปซ้ำ'],slip_pending:['bank not updated yet, try again in a few minutes','ธนาคารยังไม่อัปเดต ลองใหม่ใน 2-5 นาที'],qrcode_not_found:['QR on slip unreadable','อ่าน QR ในสลิปไม่ได้'],too_old:['transfer older than order','โอนก่อนสั่งซื้อ'],unavailable:['sent to manual review','ส่งตรวจสอบโดยทีมงาน']};
 function payLabel(o){
-  const m={pending:['Waiting for payment','รอชำระเงิน'],slip_uploaded:['Slip received, waiting for confirmation','ได้รับสลิปแล้ว รอยืนยัน'],partially_paid:['Partly paid (some shops still unpaid)','ชำระบางร้านแล้ว'],paid:['Paid ✓','ชำระแล้ว ✓'],rejected:['Payment rejected','การชำระเงินถูกปฏิเสธ']}[o.payment_status]||[o.payment_status,o.payment_status];
+  const m={pending:['Waiting for payment','รอชำระเงิน'],slip_uploaded:['Slip received, waiting for confirmation','ได้รับสลิปแล้ว รอยืนยัน'],partially_paid:['Partly paid (some shops still unpaid)','ชำระบางร้านแล้ว'],paid:['Paid ✓','ชำระแล้ว ✓'],rejected:['Payment rejected','การชำระเงินถูกปฏิเสธ'],cancelled:['Order cancelled (not paid)','ยกเลิกแล้ว (ไม่ได้ชำระเงิน)']}[o.payment_status]||[o.payment_status,o.payment_status];
   const c=o.payment_status!=='paid'&&PAY_CHECK_TXT[o.pay_check];
   return L('Payment: ','การชำระเงิน: ')+L(m[0],m[1])+(c?' · '+L(c[0],c[1]):'')+escrowHtml(o)
 }

@@ -107,7 +107,7 @@ TRACK_LOG={}; REPORT_LOG={}
 
 def shipped_orders(con,store_id):
     return con.execute('''SELECT COUNT(DISTINCT o.id) c FROM orders o JOIN order_items oi ON oi.order_id=o.id
-        JOIN products p ON p.id=oi.product_id WHERE p.store_id=? AND o.payment_status NOT IN ('pending','rejected') AND o.tracking_number!=''
+        JOIN products p ON p.id=oi.product_id WHERE p.store_id=? AND o.payment_status NOT IN ('pending','rejected','cancelled') AND o.tracking_number!=''
         ''',(store_id,)).fetchone()['c']
 
 SLIP_LOG={}
@@ -146,6 +146,7 @@ def gateway_mark_paid(con,oid,ch):
     """ch is a charge we just fetched from the provider's API (never a webhook body). Marks every shop line of the order paid and held."""
     o=con.execute('SELECT total FROM orders WHERE id=?',(oid,)).fetchone()
     if not o or not ch.get('ok') or not ch.get('paid'): return False
+    if con.execute("SELECT 1 FROM orders WHERE id=? AND status='Cancelled'",(oid,)).fetchone(): return False     # paid after we cancelled: goes to admin as a mismatch so it can be refunded
     row=con.execute('SELECT order_id,amount FROM gateway_charges WHERE charge_id=?',(ch['charge_id'],)).fetchone()
     if not row or row['order_id']!=oid or abs(float(row['amount'])-round(o['total'],2))>0.01: return False   # a charge we created ourselves, for exactly this order total
     if ch.get('amount') is not None and abs(float(ch['amount'])-round(o['total'],2))>0.01: return False   # and the provider agrees on the amount, when it reports one
@@ -291,6 +292,42 @@ def sched_poll_charges(con):
             con.commit()
     return n
 
+UNPAID_HOURS=float(os.getenv('COLLECTRA_UNPAID_HOURS','24') or 24)    # an order nobody pays within this many hours is cancelled and its stock goes back on the shelf
+
+def cancel_unpaid_order(con,oid,reason='expired'):
+    """Cancel an order that has not been paid at all and put its stock back. Returns 'cancelled', 'paid' (it was paid after all) or 'no'.
+    Never touches an order with any payment, a slip waiting for review, or a charge that has just been paid at the provider."""
+    o=con.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
+    if not o or o['status']!='Awaiting Payment' or o['payment_status']!='pending': return 'no'
+    if con.execute("SELECT 1 FROM order_payments WHERE order_id=? AND status!='unpaid'",(oid,)).fetchone(): return 'no'
+    if gateway.enabled():
+        for ch in con.execute("SELECT * FROM gateway_charges WHERE order_id=? AND status='pending'",(oid,)).fetchall():
+            res=gateway.get_charge(ch['charge_id'])
+            if res.get('ok') and res.get('paid'):
+                if gateway_mark_paid(con,oid,res): return 'paid'
+                con.execute("UPDATE gateway_charges SET status='mismatch' WHERE charge_id=?",(ch['charge_id'],)); return 'no'
+            if not res.get('ok'): return 'no'                      # cannot tell whether it was paid: leave it for the next pass
+        con.execute("UPDATE gateway_charges SET status='cancelled' WHERE order_id=? AND status='pending'",(oid,))
+    for it in con.execute('SELECT product_id,qty FROM order_items WHERE order_id=?',(oid,)).fetchall():
+        con.execute('UPDATE products SET stock=stock+? WHERE id=?',(it['qty'],it['product_id']))
+    con.execute("UPDATE orders SET status='Cancelled',payment_status='cancelled' WHERE id=?",(oid,))
+    con.execute("UPDATE order_payments SET status='cancelled' WHERE order_id=?",(oid,))
+    if reason=='expired':
+        mail_buyer(con,oid,f'Collectra: order #{oid} was cancelled / ยกเลิกออเดอร์ #{oid} แล้ว',
+            bi(f'ออเดอร์ #{oid} ถูกยกเลิกเพราะยังไม่ได้ชำระเงินภายใน {int(UNPAID_HOURS)} ชั่วโมง สินค้าถูกคืนเข้าร้านแล้ว หากยังต้องการ สั่งซื้อใหม่ได้เลย',
+               f'Order #{oid} was cancelled because it was not paid within {int(UNPAID_HOURS)} hours. The items are back on sale; you can order again any time.','#home'),'unpaid_cancel',oid)
+    return 'cancelled'
+
+def sched_cancel_unpaid(con,hours=None):
+    h=UNPAID_HOURS if hours is None else hours
+    if h<0: return 0
+    cut=(datetime.now(timezone.utc)-timedelta(hours=h)+timedelta(seconds=5 if h==0 else 0)).isoformat(timespec='seconds'); n=0
+    for r in con.execute("SELECT id FROM orders WHERE status='Awaiting Payment' AND payment_status='pending' AND created_at<? ORDER BY id LIMIT 200",(cut,)).fetchall():
+        with GW_LOCK:
+            if cancel_unpaid_order(con,r['id'])=='cancelled': n+=1
+            con.commit()
+    return n
+
 def sched_reminders(con):
     n=0; now=datetime.now(timezone.utc)
     if RELEASE_DAYS>2:
@@ -358,7 +395,7 @@ def scheduler_tick():
     """One pass of every background job. Safe to run any time and as often as you like: each job only does work that is due."""
     con=connect(); out={}
     try:
-        for name,fn in (('release',run_auto_release),('charges',sched_poll_charges),('reminders',sched_reminders),('digest',sched_digest),('mail',flush_outbox)):
+        for name,fn in (('release',run_auto_release),('charges',sched_poll_charges),('unpaid',sched_cancel_unpaid),('reminders',sched_reminders),('digest',sched_digest),('mail',flush_outbox)):
             try: out[name]=fn(con); con.commit()
             except Exception as ex:
                 traceback.print_exc(); out[name]='error: '+str(ex)[:120]; SCHED['last_error']=f'{name}: {str(ex)[:150]}'
@@ -860,6 +897,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError: oid=0
                 o=con.execute('SELECT * FROM orders WHERE id=? AND device_id=?',(oid,device)).fetchone()
                 if not o: return self.send_json({'error':'Order not found'},404)
+                if o['status']=='Cancelled': return self.send_json({'order_id':oid,'total':round(o['total'],2),'cancelled':True,'mode':'gateway' if gateway.enabled() else 'slip','groups':[]})
                 if gateway.enabled():
                     gs=order_groups(con,oid); out={'order_id':oid,'total':round(o['total'],2),'mode':'gateway','gateway_mode':gateway.mode(),
                         'groups':[{'store_id':g['store_id'],'store_name':g['store_name'],'amount':g['amount'],'status':g['status'],'escrow':g['escrow']} for g in gs]}
@@ -1008,7 +1046,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not device: return self.send_json({'error':NEED_LOGIN},401)
                 sid=int(d['store_id']); rating=max(1,min(5,int(d['rating'])))
                 bought=con.execute('''SELECT 1 FROM orders o JOIN order_items oi ON oi.order_id=o.id JOIN products p ON p.id=oi.product_id
-                    WHERE o.device_id=? AND p.store_id=? AND o.payment_status!='pending' LIMIT 1''',(device,sid)).fetchone()
+                    WHERE o.device_id=? AND p.store_id=? AND o.payment_status NOT IN ('pending','cancelled','rejected') LIMIT 1''',(device,sid)).fetchone()
                 if not bought: return self.send_json({'error':'Only buyers who have paid for an order from this shop can review it.'},403)
                 text=(d.get('text') or '')[:800]
                 old=con.execute('SELECT id FROM reviews WHERE store_id=? AND device_id=?',(sid,device)).fetchone()
@@ -1284,6 +1322,8 @@ class Handler(BaseHTTPRequestHandler):
                 ai_result=None
                 if path=='/api/payment-slip' and gateway.enabled():
                     return self.send_json({'error':'Payments through Collectra are detected automatically. No slip is needed. / ชำระผ่าน QR ของ Collectra ระบบตรวจพบอัตโนมัติ ไม่ต้องส่งสลิป'},400)
+                if con.execute("SELECT 1 FROM orders WHERE id=? AND status='Cancelled'",(oid,)).fetchone() and path=='/api/payment-slip':
+                    return self.send_json({'error':'This order was cancelled. Please place a new order. / ออเดอร์นี้ถูกยกเลิกแล้ว กรุณาสั่งซื้อใหม่'},409)
                 if path=='/api/payment-slip':
                     me=self.buyer_verified_owner(con)
                     if not me: return self.send_json({'error':NEED_LOGIN},401)
@@ -1692,6 +1732,22 @@ class Handler(BaseHTTPRequestHandler):
                 res=gateway.simulate_payment(row['charge_id'],row['amount'])
                 if not res.get('ok'): return self.send_json({'error':'The provider refused: '+str(res.get('error',''))[:150]},502)
                 return self.send_json({'ok':True})
+            if path=='/api/order-cancel':
+                d=self.read_json(); device=self.buyer_verified_owner(con)
+                if not device: return self.send_json({'error':NEED_LOGIN},401)
+                try: oid=int(d.get('order_id',0))
+                except (TypeError,ValueError): oid=0
+                if not con.execute('SELECT 1 FROM orders WHERE id=? AND device_id=?',(oid,device)).fetchone(): return self.send_json({'error':'Order not found'},404)
+                with GW_LOCK: r=cancel_unpaid_order(con,oid,'buyer'); con.commit()
+                if r=='cancelled': return self.send_json({'ok':True})
+                if r=='paid': return self.send_json({'error':'This order has just been paid, so it cannot be cancelled. / ออเดอร์นี้เพิ่งชำระเงินแล้ว จึงยกเลิกไม่ได้'},409)
+                return self.send_json({'error':'Only an unpaid order can be cancelled. If you already paid or sent a slip, please contact support. / ยกเลิกได้เฉพาะออเดอร์ที่ยังไม่ชำระเงิน'},409)
+            if path=='/api/admin/cancel-unpaid':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                d=self.read_json()
+                try: hrs=float(d.get('hours',0))
+                except (TypeError,ValueError): hrs=0
+                return self.send_json({'ok':True,'cancelled':sched_cancel_unpaid(con,max(0,hrs))})
             if path=='/api/admin/run-automation':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
                 return self.send_json({'ok':True,'ran':scheduler_tick()})

@@ -226,9 +226,14 @@ function adminAttentionHtml(d){
   const mailTxt=au.smtp?`${L('sent','ส่งแล้ว')} ${mail.sent||0} · ${L('failed','ล้มเหลว')} ${mail.failed||0}`:L('email is not set up, so notifications are skipped','ยังไม่ได้ตั้งค่าอีเมล จึงยังไม่ส่งแจ้งเตือน');
   return `<section id="adminAttn" class="panel" style="grid-column:1/-1"><h2>${L('Needs attention','ต้องดู')} (${a.reduce((n,x)=>n+x.count,0)})</h2>${rows}
   <p class="sub" style="margin-top:10px">${L('Automation','ระบบอัตโนมัติ')}: ${au.scheduler===false?L('OFF','ปิดอยู่'):L('ON','เปิดอยู่')} · ${L('last ran','รันล่าสุด')} ${esc(when)} · ${L('Emails','อีเมล')}: ${mailTxt}${au.last_error?` · <span style="color:#b3261e">${esc(au.last_error)}</span>`:''}${au.smtp&&!au.admin_email?` · ${L('Set ADMIN_NOTIFY_EMAIL to get the daily summary.','ตั้ง ADMIN_NOTIFY_EMAIL เพื่อรับสรุปประจำวัน')}`:''}</p>
-  <button class="btn btn-ghost" onclick="runAutomation()">${L('Run automation now','สั่งรันระบบอัตโนมัติตอนนี้')}</button> <button class="btn btn-ghost" onclick="cancelAllUnpaid()">${L('Cancel all unpaid orders now','ยกเลิกออเดอร์ที่ยังไม่จ่ายทั้งหมดตอนนี้')}</button></section>`;
+  <button class="btn btn-ghost" onclick="runAutomation()">${L('Run automation now','สั่งรันระบบอัตโนมัติตอนนี้')}</button> <button class="btn btn-ghost" onclick="testEmail()">${L('Send test email','ส่งอีเมลทดสอบ')}</button> <button class="btn btn-ghost" onclick="retryMail()">${L('Retry failed emails','ส่งอีเมลที่ล้มเหลวอีกครั้ง')}</button> <button class="btn btn-ghost" onclick="cancelAllUnpaid()">${L('Cancel all unpaid orders now','ยกเลิกออเดอร์ที่ยังไม่จ่ายทั้งหมดตอนนี้')}</button></section>`;
 }
 async function simulatePay(charge_id){try{await adminPost('/api/admin/simulate-payment',{charge_id});toast(L('Sent. The payment shows up within a minute.','ส่งแล้ว รายการจ่ายจะขึ้นภายใน 1 นาที'))}catch(e){toast(e.message)}}
+async function testEmail(){
+  try{const r=await api('/api/admin/test-email',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:'{}'});
+    alert(r.ok?L('Sent to ','ส่งแล้วไปที่ ')+r.to+L('. Check the inbox and the spam folder.',' ตรวจกล่องจดหมายและโฟลเดอร์ Spam'):L('Could not send: ','ส่งไม่ได้: ')+r.error)}catch(e){toast(e.message)}
+}
+async function retryMail(){try{const r=await api('/api/admin/retry-mail',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:'{}'});toast((r.retrying||0)+' '+L('emails queued again','อีเมลถูกส่งใหม่'));loadAdmin()}catch(e){toast(e.message)}}
 async function cancelAllUnpaid(){
   if(!confirm(L('Cancel every order that has not been paid and put the items back on sale? Paid orders and slips waiting for review are never touched.','ยกเลิกทุกออเดอร์ที่ยังไม่จ่ายเงินและคืนสินค้าเข้าร้านใช่ไหม ออเดอร์ที่จ่ายแล้วและสลิปที่รอตรวจจะไม่ถูกแตะต้อง')))return;
   try{const r=await api('/api/admin/cancel-unpaid',{method:'POST',headers:{...JSON_HDR,'X-Admin-Key':state.adminKey},body:JSON.stringify({hours:0})});toast((r.cancelled||0)+' '+L('orders cancelled','ออเดอร์ถูกยกเลิก'));loadAdmin()}catch(e){toast(e.message)}

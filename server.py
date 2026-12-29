@@ -352,7 +352,12 @@ def admin_attention(con):
         g=json.loads(state_get(con,'gw_error') or 'null')
         if g and datetime.fromisoformat(g['at'])>now-timedelta(hours=6): gwe=g['msg']
     except Exception: gwe=None
+    mf=con.execute("SELECT COUNT(*) n,MAX(id) m FROM outbox WHERE status='failed' AND created_at>?",((now-timedelta(hours=48)).isoformat(timespec='seconds'),)).fetchone()
+    mferr=''
+    if mf['n']:
+        r=con.execute('SELECT error FROM outbox WHERE id=?',(mf['m'],)).fetchone(); mferr=(r['error'] if r else '')[:140]
     items=[
+      ('mailfail','Emails that could not be sent (last error: '+mferr+'). Use "Send test email" to check the settings.','อีเมลที่ส่งไม่ออก (ข้อผิดพลาดล่าสุด: '+mferr+') กด "ส่งอีเมลทดสอบ" เพื่อเช็กการตั้งค่า',mf['n'],'danger'),
       ('gateway','Payment provider refused to create a QR code: '+str(gwe),'ผู้ให้บริการชำระเงินไม่ยอมสร้าง QR: '+str(gwe),1 if gwe else 0,'danger'),
       ('mismatch','Payments that do not match an order (money received, check the provider dashboard)','เงินเข้าแต่ไม่ตรงออเดอร์ ต้องตรวจในหน้าผู้ให้บริการ',c("SELECT COUNT(*) FROM gateway_charges WHERE status='mismatch'"),'danger'),
       ('disputes','Open disputes to decide','ข้อพิพาทที่รอตัดสิน',c("SELECT COUNT(*) FROM disputes WHERE status='open'"),'warn'),
@@ -1748,6 +1753,18 @@ class Handler(BaseHTTPRequestHandler):
                 try: hrs=float(d.get('hours',0))
                 except (TypeError,ValueError): hrs=0
                 return self.send_json({'ok':True,'cancelled':sched_cancel_unpaid(con,max(0,hrs))})
+            if path=='/api/admin/test-email':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                to=os.getenv('ADMIN_NOTIFY_EMAIL','').strip()
+                if not smtp_configured(): return self.send_json({'ok':False,'error':'SMTP_HOST is not set on the server'})
+                if not to: return self.send_json({'ok':False,'error':'ADMIN_NOTIFY_EMAIL is not set on the server'})
+                try: send_mail(to,'Collectra test email / อีเมลทดสอบ Collectra','If you can read this, Collectra can send email.\n\nถ้าอ่านข้อความนี้ได้ แสดงว่า Collectra ส่งอีเมลได้แล้ว')
+                except Exception as ex: return self.send_json({'ok':False,'error':(type(ex).__name__+': '+str(ex))[:260]})
+                return self.send_json({'ok':True,'to':to})
+            if path=='/api/admin/retry-mail':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                n=con.execute("UPDATE outbox SET status='pending',attempts=0 WHERE status='failed' AND created_at>?",((datetime.now(timezone.utc)-timedelta(hours=48)).isoformat(timespec='seconds'),)).rowcount; con.commit()
+                return self.send_json({'ok':True,'retrying':n,'ran':flush_outbox(con)})
             if path=='/api/admin/run-automation':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
                 return self.send_json({'ok':True,'ran':scheduler_tick()})

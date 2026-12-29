@@ -617,9 +617,24 @@ def new_reset_token(con,seller_id,ttl):
     con.execute('INSERT INTO seller_resets(token_hash,seller_id,expires_at,used,created_at) VALUES(?,?,?,0,?)',(sha(tok),seller_id,int(time.time())+ttl,now_iso()))
     return tok
 
-def smtp_configured(): return bool(os.getenv('SMTP_HOST'))
+def smtp_configured(): return bool(os.getenv('SMTP_HOST') or os.getenv('BREVO_API_KEY'))
+
+def send_mail_api(to,subject,body):
+    """Sends through Brevo's HTTPS API (no SMTP ports). Key lives only in the BREVO_API_KEY env var on Render."""
+    import urllib.request, urllib.error
+    from email.utils import parseaddr
+    name,addr=parseaddr(os.getenv('BREVO_SENDER') or os.getenv('SMTP_FROM') or os.getenv('SMTP_USER') or '')
+    if not addr: raise RuntimeError('Set SMTP_FROM (or BREVO_SENDER) to your verified sender address')
+    payload={'sender':{'name':name or 'Collectra','email':addr},'to':[{'email':to}],'subject':subject,'textContent':body}
+    req=urllib.request.Request(os.getenv('COLLECTRA_BREVO_URL','https://api.brevo.com/v3/smtp/email'),data=json.dumps(payload).encode('utf-8'),
+        headers={'api-key':os.getenv('BREVO_API_KEY','').strip(),'content-type':'application/json','accept':'application/json'},method='POST')
+    try:
+        with urllib.request.urlopen(req,timeout=20) as r: r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError('Brevo HTTP %s: %s'%(e.code,e.read().decode('utf-8','replace')[:150]))
 
 def send_mail(to,subject,body):
+    if os.getenv('BREVO_API_KEY','').strip(): return send_mail_api(to,subject,body)
     msg=EmailMessage(); msg['Subject']=subject
     msg['From']=os.getenv('SMTP_FROM') or os.getenv('SMTP_USER') or 'no-reply@collectra.local'; msg['To']=to
     msg.set_content(body)
@@ -633,6 +648,7 @@ def send_mail(to,subject,body):
         sm.send_message(msg)
 
 def smtp_diagnose():
+    if os.getenv('BREVO_API_KEY','').strip(): return 'using Brevo API'
     """Walks through an SMTP login step by step and says where it stops. Never includes the password."""
     host=os.getenv('SMTP_HOST','').strip(); port=int(os.getenv('SMTP_PORT','587') or 587); user=(os.getenv('SMTP_USER') or '').strip()
     out=[f'host={host} port={port} user={user or "(none)"} starttls={os.getenv("SMTP_STARTTLS","on")}']

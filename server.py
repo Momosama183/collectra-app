@@ -396,11 +396,38 @@ def sched_digest(con):
     if body: queue_mail(con,to,f'Collectra daily summary {today} / สรุปประจำวัน',body,'digest',today)
     return bool(body)
 
+BACKUP_DIR=DATA/'backups'
+BACKUP_KEEP=max(1,int(os.getenv('COLLECTRA_BACKUP_KEEP','7') or 7))
+
+def make_backup():
+    """Consistent copy of the database (SQLite online-backup API, safe while the site is running). Keeps the newest BACKUP_KEEP copies."""
+    BACKUP_DIR.mkdir(parents=True,exist_ok=True)
+    dest=BACKUP_DIR/('collectra-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')+'.db')
+    src=connect(); dst=sqlite3.connect(dest)
+    try: src.backup(dst)
+    finally: dst.close(); src.close()
+    old=sorted(BACKUP_DIR.glob('collectra-*.db'))
+    for f in old[:-BACKUP_KEEP]:
+        try: f.unlink()
+        except OSError: pass
+    return dest
+
+def last_backup():
+    fs=sorted(BACKUP_DIR.glob('collectra-*.db')) if BACKUP_DIR.exists() else []
+    if not fs: return None
+    return {'file':fs[-1].name,'at':datetime.fromtimestamp(fs[-1].stat().st_mtime,timezone.utc).isoformat(timespec='seconds'),'count':len(fs),'mb':round(fs[-1].stat().st_size/1048576,2)}
+
+def sched_backup(con):
+    """Once a day (when the newest copy is older than 20 hours)."""
+    lb=last_backup()
+    if lb and (datetime.now(timezone.utc)-datetime.fromisoformat(lb['at'])).total_seconds()<20*3600: return 'fresh'
+    return make_backup().name
+
 def scheduler_tick():
     """One pass of every background job. Safe to run any time and as often as you like: each job only does work that is due."""
     con=connect(); out={}
     try:
-        for name,fn in (('release',run_auto_release),('charges',sched_poll_charges),('unpaid',sched_cancel_unpaid),('reminders',sched_reminders),('digest',sched_digest),('mail',flush_outbox)):
+        for name,fn in (('release',run_auto_release),('charges',sched_poll_charges),('unpaid',sched_cancel_unpaid),('reminders',sched_reminders),('digest',sched_digest),('backup',sched_backup),('mail',flush_outbox)):
             try: out[name]=fn(con); con.commit()
             except Exception as ex:
                 traceback.print_exc(); out[name]='error: '+str(ex)[:120]; SCHED['last_error']=f'{name}: {str(ex)[:150]}'
@@ -418,7 +445,7 @@ def scheduler_loop():
 def automation_status(con):
     mail={r['status']:r['n'] for r in con.execute('SELECT status,COUNT(*) n FROM outbox GROUP BY status').fetchall()}
     return {'scheduler':os.getenv('COLLECTRA_SCHEDULER','on').lower()!='off','last_tick':SCHED['last_tick'],'ticks':SCHED['ticks'],'last_error':SCHED['last_error'],
-            'smtp':smtp_configured(),'admin_email':bool(os.getenv('ADMIN_NOTIFY_EMAIL')),'mail':mail,'digest_hour':DIGEST_HOUR}
+            'smtp':smtp_configured(),'admin_email':bool(os.getenv('ADMIN_NOTIFY_EMAIL')),'mail':mail,'digest_hour':DIGEST_HOUR,'backup':last_backup()}
 
 def seller_balance(con,sid):
     avail=con.execute('SELECT COALESCE(SUM(amount),0) a FROM seller_ledger WHERE store_id=?',(sid,)).fetchone()['a']
@@ -1807,6 +1834,13 @@ class Handler(BaseHTTPRequestHandler):
                 try: send_mail(to,'Collectra test email / อีเมลทดสอบ Collectra','If you can read this, Collectra can send email.\n\nถ้าอ่านข้อความนี้ได้ แสดงว่า Collectra ส่งอีเมลได้แล้ว')
                 except Exception as ex: return self.send_json({'ok':False,'error':(type(ex).__name__+': '+str(ex))[:200]+' || '+smtp_diagnose()})
                 return self.send_json({'ok':True,'to':to})
+            if path=='/api/admin/backup-download':
+                if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
+                import gzip
+                f=make_backup(); data=gzip.compress(f.read_bytes(),6)
+                self.send_response(200); self.sec_headers(); self.send_header('Content-Type','application/gzip')
+                self.send_header('Content-Disposition',f'attachment; filename="{f.name}.gz"'); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers()
+                self.wfile.write(data); return
             if path=='/api/admin/retry-mail':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
                 n=con.execute("UPDATE outbox SET status='pending',attempts=0 WHERE status='failed' AND created_at>?",((datetime.now(timezone.utc)-timedelta(hours=48)).isoformat(timespec='seconds'),)).rowcount; con.commit()

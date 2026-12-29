@@ -624,10 +624,40 @@ def send_mail(to,subject,body):
     msg['From']=os.getenv('SMTP_FROM') or os.getenv('SMTP_USER') or 'no-reply@collectra.local'; msg['To']=to
     msg.set_content(body)
     port=int(os.getenv('SMTP_PORT','587'))
-    with smtplib.SMTP(os.getenv('SMTP_HOST'),port,timeout=15) as sm:
-        if port!=25 and os.getenv('SMTP_STARTTLS','on').lower()!='off': sm.starttls()
-        if os.getenv('SMTP_USER'): sm.login(os.getenv('SMTP_USER'),os.getenv('SMTP_PASS',''))
+    host=os.getenv('SMTP_HOST','').strip()
+    # port 465 speaks TLS from the first byte (SMTP_SSL); 587 starts plain and upgrades (STARTTLS). Mixing them gives "Connection unexpectedly closed".
+    cm=smtplib.SMTP_SSL(host,port,timeout=15) if port==465 else smtplib.SMTP(host,port,timeout=15)
+    with cm as sm:
+        if port not in (25,465) and os.getenv('SMTP_STARTTLS','on').lower()!='off': sm.starttls()
+        if os.getenv('SMTP_USER'): sm.login(os.getenv('SMTP_USER').strip(),os.getenv('SMTP_PASS','').replace(' ','').strip())
         sm.send_message(msg)
+
+def smtp_diagnose():
+    """Walks through an SMTP login step by step and says where it stops. Never includes the password."""
+    host=os.getenv('SMTP_HOST','').strip(); port=int(os.getenv('SMTP_PORT','587') or 587); user=(os.getenv('SMTP_USER') or '').strip()
+    out=[f'host={host} port={port} user={user or "(none)"} starttls={os.getenv("SMTP_STARTTLS","on")}']
+    try:
+        import socket
+        sk=socket.create_connection((host,port),10); sk.close(); out.append('1 network connect: OK')
+    except Exception as ex:
+        out.append('1 network connect: FAILED '+type(ex).__name__+' '+str(ex)[:90]); return ' | '.join(out)
+    sm=None
+    try:
+        sm=smtplib.SMTP_SSL(host,port,timeout=15) if port==465 else smtplib.SMTP(host,port,timeout=15)
+        out.append('2 server greeting: OK')
+        sm.ehlo(); out.append('3 hello: OK')
+        if port not in (25,465) and os.getenv('SMTP_STARTTLS','on').lower()!='off':
+            sm.starttls(); sm.ehlo(); out.append('4 encryption: OK')
+        if user:
+            sm.login(user,os.getenv('SMTP_PASS','').replace(' ','').strip()); out.append('5 login: OK')
+        out.append('ALL STEPS OK')
+    except Exception as ex:
+        out.append(f'FAILED at step {len(out)}: '+type(ex).__name__+' '+str(ex)[:140])
+    finally:
+        try:
+            if sm: sm.close()
+        except Exception: pass
+    return ' | '.join(out)
 
 def send_reset_email(to,link):
     send_mail(to,'Reset your Collectra password / รีเซ็ตรหัสผ่าน Collectra',
@@ -1759,7 +1789,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not smtp_configured(): return self.send_json({'ok':False,'error':'SMTP_HOST is not set on the server'})
                 if not to: return self.send_json({'ok':False,'error':'ADMIN_NOTIFY_EMAIL is not set on the server'})
                 try: send_mail(to,'Collectra test email / อีเมลทดสอบ Collectra','If you can read this, Collectra can send email.\n\nถ้าอ่านข้อความนี้ได้ แสดงว่า Collectra ส่งอีเมลได้แล้ว')
-                except Exception as ex: return self.send_json({'ok':False,'error':(type(ex).__name__+': '+str(ex))[:260]})
+                except Exception as ex: return self.send_json({'ok':False,'error':(type(ex).__name__+': '+str(ex))[:200]+' || '+smtp_diagnose()})
                 return self.send_json({'ok':True,'to':to})
             if path=='/api/admin/retry-mail':
                 if not self.admin_ok(): return self.send_json({'error':'Unauthorized'},401)
